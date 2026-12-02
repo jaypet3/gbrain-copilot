@@ -2,6 +2,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { currentExitCode } from '../core/cli-force-exit.ts';
 import { consentGate, engineConsentEnv } from '../core/consent-cli.ts';
 import { serr, slog } from '../core/console-prefix.ts';
+import { DEFAULT_BRANCH, GITHUB_URL } from '../core/repo-coordinates.ts';
 import {
   planEmbeddingMigration,
   applyEmbeddingMigration,
@@ -54,7 +55,7 @@ export const GLOBAL_MIGRATION_LOCK_ID = 'gbrain-embedding-migration';
 
 export const EMBEDDING_MIGRATION_RECOVERY = {
   status_command: 'gbrain migrate embeddings --status --json',
-  docs: 'docs/guides/embedding-migration.md#recovery',
+  docs: `${GITHUB_URL}/blob/${DEFAULT_BRANCH}/docs/guides/embedding-migration.md#recovery`,
   partial_state: 'Previously committed progress and authorization debits may remain.',
   action: 'Inspect the selected brain using the same --brain selection before retrying. Do not blindly retry or reset the migration marker.',
   authorization: 'Increasing --max-cost-usd renews authorization for a larger total cap; it does not reset prior debits.',
