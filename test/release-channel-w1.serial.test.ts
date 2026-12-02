@@ -186,7 +186,7 @@ for (const brain of ['repo-less', 'repo'] as const) {
 
     for (const [shape, mtimeOffset] of [['only checked_at is ahead', -2 * 3600_000], ['the file was written while the clock was ahead', 24 * 3600_000]] as const) {
       test(`#8795: a cache stamped a day in the future (${shape}) is stale, and the next check replaces it with the withdrawal`, async () => {
-        writeConfig({}, brain);
+        writeConfig({ self_upgrade: { channel: 'stable' } }, brain);
         const path = join(dotG(), 'update-check.stable.json');
         writeUpdateCache({ kind: 'up_to_date', current: VERSION }, { channel: 'stable', checkedAt: Date.now() + 24 * 3600_000, latest: VERSION });
         const mtime = (Date.now() + mtimeOffset) / 1000;
@@ -210,7 +210,7 @@ for (const brain of ['repo-less', 'repo'] as const) {
     });
 
     test('#8795: a cache file a network home\'s file server stamped ahead, checked by this clock, stays fresh', () => {
-      writeConfig({}, brain);
+      writeConfig({ self_upgrade: { channel: 'stable' } }, brain);
       const path = join(dotG(), 'update-check.stable.json');
       writeUpdateCache({ kind: 'upgrade_available', current: VERSION, latest: AHEAD }, { channel: 'stable' });
       const mtime = (Date.now() + 10 * 60_000) / 1000;

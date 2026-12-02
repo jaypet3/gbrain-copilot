@@ -23,7 +23,7 @@ import { CANARY_CONTEXT, parseCanaryPosters, type CommitStatus } from '../../scr
 import { parseStableRecord } from '../../src/core/stable-channel.ts';
 
 const ROOT = join(import.meta.dir, '..', '..');
-const REPO = 'garrytan/gbrain';
+const REPO = 'jaypetez/gbrain-copilot';
 const NOW = new Date('2026-11-10T13:17:00Z');
 const sha = (n: number) => String(n).padStart(40, 'c');
 const tree = (n: number) => String(n).padStart(40, 'e');
@@ -39,8 +39,8 @@ const fail: GitResult = { code: 1, stdout: '', stderr: 'fatal: bad revision' };
 interface World {
   /** Linear history: commit n is an ancestor of every commit >= n. */
   head: number;
-  /** origin/master's commit (default head); a release tag above it is off master. */
-  master?: number;
+  /** origin/main's commit (default head); a release tag above it is off main. */
+  main?: number;
   releases: Record<string, number>;
   stable: { version: string; commit: number; message: string };
   /** `important`: the class its changelog.d fragment's front matter names. */
@@ -81,7 +81,7 @@ function world(w: World) {
   };
   for (const [v, c] of Object.entries(w.releases)) tags[`v${v}`] = { commit: c, object: sha(c) };
   const commitOf = (spec: string): number | null => {
-    if (spec === 'refs/remotes/origin/master') return w.master ?? w.head;
+    if (spec === 'refs/remotes/origin/main') return w.main ?? w.head;
     const name = spec.replace(/^refs\/tags\//, '');
     if (tags[name]) return tags[name]!.commit;
     const n = Number.parseInt(spec.replace(/^c+/, ''), 10);
@@ -204,7 +204,7 @@ function matrixRun(id: number, commit: number, releases: Record<string, number>,
   const version = Object.entries(releases).find(([, c]) => c === commit)![0];
   const red = receipt.red ?? [];
   return {
-    id, status: 'completed', conclusion: red.length ? 'failure' : 'success', head_sha: HARNESS, head_branch: 'master', event: 'schedule',
+    id, status: 'completed', conclusion: red.length ? 'failure' : 'success', head_sha: HARNESS, head_branch: 'main', event: 'schedule',
     html_url: `https://github.com/${REPO}/actions/runs/${id}`, ...over,
     receipt: {
       schema: 'gbrain-upgrade-matrix-run/1', harness: { sha: HARNESS }, candidate: { tag: `v${version}`, sha: sha(commit), tree: tree(commit) }, profile: 'full',
@@ -226,10 +226,10 @@ const base = (over: Partial<World> = {}): World => ({
 describe('scheduleAuthorized', () => {
   test('only a schedule event of stable-daily.yml on a branch of this repository', () => {
     const env = (event: string, ref: string) => ({ GITHUB_EVENT_NAME: event, GITHUB_WORKFLOW_REF: ref });
-    expect(scheduleAuthorized(env('schedule', `${REPO}/.github/workflows/stable-daily.yml@refs/heads/master`), REPO)).toBe(true);
-    expect(scheduleAuthorized(env('workflow_dispatch', `${REPO}/.github/workflows/stable-daily.yml@refs/heads/master`), REPO)).toBe(false);
-    expect(scheduleAuthorized(env('schedule', `${REPO}/.github/workflows/promote-stable.yml@refs/heads/master`), REPO)).toBe(false);
-    expect(scheduleAuthorized(env('schedule', `acme-example/gbrain/.github/workflows/stable-daily.yml@refs/heads/master`), REPO)).toBe(false);
+    expect(scheduleAuthorized(env('schedule', `${REPO}/.github/workflows/stable-daily.yml@refs/heads/main`), REPO)).toBe(true);
+    expect(scheduleAuthorized(env('workflow_dispatch', `${REPO}/.github/workflows/stable-daily.yml@refs/heads/main`), REPO)).toBe(false);
+    expect(scheduleAuthorized(env('schedule', `${REPO}/.github/workflows/promote-stable.yml@refs/heads/main`), REPO)).toBe(false);
+    expect(scheduleAuthorized(env('schedule', `acme-example/gbrain/.github/workflows/stable-daily.yml@refs/heads/main`), REPO)).toBe(false);
     expect(scheduleAuthorized(env('schedule', `${REPO}/.github/workflows/stable-daily.yml@refs/tags/v1`), REPO)).toBe(false);
     expect(scheduleAuthorized({}, REPO)).toBe(false);
   });
@@ -437,17 +437,17 @@ describe('daily: weekly floor', () => {
     expect(w.logs.some(l => l.startsWith('::warning::') && l.includes('past the 7-day floor'))).toBe(true);
   });
 
-  test('a release tag whose commit is not on master is never soaked or promoted by the schedule', async () => {
-    const w = world(base({ stable: old, master: 3, runs: [soak(9, 3), soak(10, 4)] }));
+  test('a release tag whose commit is not on main is never soaked or promoted by the schedule', async () => {
+    const w = world(base({ stable: old, main: 3, runs: [soak(9, 3), soak(10, 4)] }));
     const r = await daily(w.deps);
     expect(r.action === 'promoted' && r.promotion.version).toBe('1.0.3');
     expect(w.logs.some(l => l.includes('skipping v1.0.4'))).toBe(true);
-    const fresh = world(base({ stable: old, master: 3 }));
+    const fresh = world(base({ stable: old, main: 3 }));
     expect(await daily(fresh.deps)).toMatchObject({ action: 'soak_dispatched', version: '1.0.3' });
-    const direct = world(base({ master: 3, runs: [soak(10, 4)] }));
+    const direct = world(base({ main: 3, runs: [soak(10, 4)] }));
     const error = await promote(direct.deps, { version: '1.0.4', soakRunUrl: `https://github.com/${REPO}/actions/runs/10`, scoreboardUrl: '', rollback: false, reason: '' }).then(() => null, e => e);
     expect(error).toBeInstanceOf(Refusal);
-    expect((error as Error).message).toMatch(/not on master/);
+    expect((error as Error).message).toMatch(/not on main/);
   });
 
   test('a manual dispatch with dry_run=false needs the maintainer role before it dispatches anything', async () => {
@@ -536,10 +536,10 @@ describe('daily: the upgrade matrix gates stable (stability plan 3a)', () => {
     expect((await daily(labelled.deps)).action).toBe('promoted');
   });
 
-  test('a soaked candidate with no matrix run gets one dispatch on its tag from master; an active matrix run means wait; a dry run says what it would dispatch', async () => {
+  test('a soaked candidate with no matrix run gets one dispatch on its tag from main; an active matrix run means wait; a dry run says what it would dispatch', async () => {
     const none = world(base({ stable: old, runs: [soak(9, 4)], matrix: [] }));
     expect(await daily(none.deps)).toMatchObject({ action: 'matrix_dispatched', version: '1.0.4' });
-    expect(none.posts).toEqual([{ path: `repos/${REPO}/actions/workflows/upgrade-matrix.yml/dispatches`, body: { ref: 'master', inputs: { candidate: 'v1.0.4' } } }]);
+    expect(none.posts).toEqual([{ path: `repos/${REPO}/actions/workflows/upgrade-matrix.yml/dispatches`, body: { ref: 'main', inputs: { candidate: 'v1.0.4' } } }]);
     expect(none.pushes).toEqual([]);
     const active = world(base({ stable: old, runs: [soak(9, 4)], matrix: [{ ...matrixRun(800, 4, RELEASES), status: 'in_progress', conclusion: null, receipt: null }] }));
     expect((await daily(active.deps)).action).toBe('waiting');
@@ -820,15 +820,14 @@ describe('daily: the install canary gates stable', () => {
 
 describe('stable-daily.yml', () => {
   const wf = load(readFileSync(join(ROOT, '.github/workflows/stable-daily.yml'), 'utf8')) as {
-    on: { schedule: Array<{ cron: string }>; workflow_dispatch: { inputs: Record<string, { default: unknown; type: string }> } };
+    on: { workflow_dispatch: { inputs: Record<string, { default: unknown; type: string }> } };
     permissions: Record<string, string>;
     concurrency: { group: string; 'cancel-in-progress': boolean };
     jobs: { daily: { steps: Array<{ run?: string; env?: Record<string, string> }> } };
   };
 
-  test('runs twice a day plus a dry-run-by-default dispatch, sharing the promote-stable concurrency group', () => {
-    expect(Object.keys(wf.on).sort()).toEqual(['schedule', 'workflow_dispatch']);
-    expect(wf.on.schedule.map(s => s.cron)).toEqual(['17 5 * * *', '17 13 * * *']);
+  test('is dispatch-only and dry-run by default, sharing the promote-stable concurrency group', () => {
+    expect(Object.keys(wf.on)).toEqual(['workflow_dispatch']);
     expect(wf.on.workflow_dispatch.inputs.dry_run).toMatchObject({ type: 'boolean', default: true });
     expect(wf.permissions).toEqual({ contents: 'write', actions: 'write', issues: 'read', 'pull-requests': 'read', statuses: 'read' });
     expect(wf.concurrency).toEqual({ group: 'promote-stable', 'cancel-in-progress': false });

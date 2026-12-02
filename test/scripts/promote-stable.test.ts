@@ -237,7 +237,7 @@ describe('soak run validation', () => {
       expect(() => checkSoakRun(good, name, RUN_URL)).not.toThrow();
     }
     expect(normaliseWorkflowPath('soak.yml')).toBe(SOAK);
-    expect(normaliseWorkflowPath('.github/workflows/soak.yml@refs/heads/master')).toBe(SOAK);
+    expect(normaliseWorkflowPath('.github/workflows/soak.yml@refs/heads/main')).toBe(SOAK);
   });
 
   test('refuses a run that has not completed or did not succeed', () => {
@@ -565,7 +565,7 @@ describe('promote against real git', () => {
         git(work, 'commit', '-q', '-m', `release ${version}`);
         git(work, 'tag', `v${version}`);
       }
-      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/master', '--tags');
+      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main', '--tags');
       const head = git(work, 'rev-parse', 'HEAD');
       const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
       const run: SoakRun = { status: 'completed', conclusion: 'success', path: SOAK, head_sha: head };
@@ -726,7 +726,7 @@ describe('stable.json bridge for a stable promoted before the evidence record (G
       const fields: TagFields = { ...prior, version: '1.0.0', commit, tree: git(work, 'rev-parse', 'HEAD^{tree}'), previous: null };
       // What a promotion without the evidence record left: the annotated tags, no stable-record branch.
       for (const tag of ['stable-v1.0.0', 'stable']) git(work, 'tag', '-a', '--cleanup=verbatim', '-m', renderTagMessage(fields), tag, commit);
-      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/master', '--tags');
+      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main', '--tags');
       const stableObject = git(work, 'rev-parse', 'refs/tags/stable');
       const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
       const deps = (): PromoteDeps => ({
@@ -759,7 +759,7 @@ describe('stable.json bridge for a stable promoted before the evidence record (G
 describe('promote: the upgrade matrix run (stability plan 3a)', () => {
   const MATRIX_URL = `https://github.com/${REPO}/actions/runs/777`;
   const HARNESS = sha('f');
-  const greenRun = { id: 777, status: 'completed', conclusion: 'success', head_sha: HARNESS, head_branch: 'master', event: 'schedule', path: '.github/workflows/upgrade-matrix.yml' };
+  const greenRun = { id: 777, status: 'completed', conclusion: 'success', head_sha: HARNESS, head_branch: 'main', event: 'schedule', path: '.github/workflows/upgrade-matrix.yml' };
   const greenReceipt = (): MatrixReceipt => ({
     schema: 'gbrain-upgrade-matrix-run/1', harness: { sha: HARNESS }, candidate: { tag: 'v0.60.361.0', sha: sha('b'), tree: sha('2') }, profile: 'full',
     status: 'green', cells: [], red: [], holds: [], foreign_receipts: [], from: [{ tag: 'v0.60.360.0', roles: ['N-1', 'stable-window'] }], skipped: [],

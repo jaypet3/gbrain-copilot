@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { load as loadYaml } from 'js-yaml';
@@ -10,32 +10,27 @@ type Job = {
 };
 const root = join(import.meta.dir, '../..');
 const load = (name: string) => loadYaml(readFileSync(join(root, '.github/workflows', name), 'utf8')) as { jobs: Record<string, Job> };
-const normal = 'ubicloud-standard-16-ubuntu-2404';
-const heavy = 'ubicloud-standard-30-ubuntu-2404';
-const small = 'ubicloud-standard-2-ubuntu-2404';
-const report = 'ubicloud-standard-4-ubuntu-2404';
+const normal = 'ubuntu-latest';
+const heavy = normal;
+const small = normal;
+const report = normal;
 const single = report;
-const pooled = 'ubicloud-standard-8-ubuntu-2404';
-const arm = 'ubicloud-standard-4-arm-ubuntu-2404';
+const pooled = normal;
+const arm = 'ubuntu-24.04-arm';
 const targetRunners = (job: Job) =>
   JSON.parse(/fromJSON\('([^']+)'\)\[matrix\.target\]/.exec(job['runs-on']!)![1]!) as Record<string, string>;
 
-// Fork (gbrain-copilot): pins upstream's CI topology (Ubicloud runners / nightly schedules); the fork runs on GitHub-hosted runners with schedules off.
-describe.skip('CI runner routing', () => {
-  test('owned Linux validation jobs use Ubicloud without moving release publishing', () => {
-    for (const file of ['test.yml', 'e2e.yml', 'heavy-tests.yml', 'persistence-validation.yml', 'convergence-nightly.yml', 'native-locks.yml', 'actionlint.yml', 'semgrep.yml', 'harness-check.yml']) {
+describe('CI runner routing', () => {
+  test('workflows never select unavailable upstream runners', () => {
+    for (const file of readdirSync(join(root, '.github/workflows')).filter(name => name.endsWith('.yml'))) {
       for (const job of Object.values(load(file).jobs)) {
-        const runner = job['runs-on'];
-        if (!runner || runner.startsWith('${{')) continue;
-        expect(runner, file).toMatch(/^ubicloud-standard-(2|4|8|16|30)-ubuntu-2404$/);
+        expect(job['runs-on'] ?? '', file).not.toContain('ubicloud-');
       }
     }
-    const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
-    expect(release).not.toContain('ubicloud');
     expect(load('osv-scanner.yml').jobs['osv-scan']['runs-on']).toBeUndefined();
   });
 
-  test('single-process lanes use 4 vCPUs, persistence soak and reconciliation 2, pooled lanes 8, and the label-gated heavy suite keeps 30', () => {
+  test('the fork routes Linux validation lanes to GitHub-hosted runners', () => {
     // Measured: a unit shard is one bun process (1.1-1.5 busy cores on average)
     // and took the same time on 4, 8 and 16 vCPUs; verify matches 16 vCPUs at 8.
     for (const name of ['slow-brainbench-e2e', 'brainbench', 'slow-entity-resolve-perf', 'admin-browser', 'shared-skills-compatibility']) {
@@ -62,7 +57,7 @@ describe.skip('CI runner routing', () => {
     expect(load('heavy-tests.yml').jobs.heavy['runs-on']).toBe(heavy);
   });
 
-  test('Selected E2E shards run on 2 vCPUs; unit shards and the serial pool on 4 (C1, C8; C4 reverted)', () => {
+  test('selected E2E, unit shards and serial runs use the hosted Linux runner', () => {
     // A 25-file E2E sample took 442s on 2 cores vs 455s on 4. Unit shards stay on
     // 4: on PR #6013 the 2-vCPU cell raised the unit shard mean from 542s to 608s
     // and made Test the critical path (V-2 revert). The serial shards finish far
@@ -96,7 +91,7 @@ describe.skip('CI runner routing', () => {
   test('macOS 26 validation is pinned, time-boxed, label-gated on pull requests and uses no secrets', () => {
     const text = readFileSync(join(root, '.github/workflows/macos-validation.yml'), 'utf8');
     const workflow = loadYaml(text) as { on: Record<string, unknown>; jobs: Record<string, Job & { 'timeout-minutes'?: number; if?: string }> };
-    expect(Object.keys(workflow.on).sort()).toEqual(['pull_request', 'schedule', 'workflow_dispatch']);
+    expect(Object.keys(workflow.on).sort()).toEqual(['pull_request', 'workflow_dispatch']);
     const job = workflow.jobs['macos-26']!;
     expect(job['runs-on']).toBe('macos-26');
     expect(job['timeout-minutes']).toBeGreaterThan(0);
@@ -104,7 +99,7 @@ describe.skip('CI runner routing', () => {
     expect(text).not.toMatch(/\$\{\{[^}]*secrets\./);
   });
 
-  test('status and planning jobs stay small while coverage reports retain memory headroom', () => {
+  test('status, planning, and coverage reports use the hosted Linux runner', () => {
     for (const name of ['changes', 'gitleaks', 'dependency-audit', 'test-status', 'native-only-status']) {
       expect(load('test.yml').jobs[name]['runs-on'], name).toBe(small);
     }
@@ -115,9 +110,7 @@ describe.skip('CI runner routing', () => {
     expect(load('semgrep.yml').jobs.semgrep['runs-on']).toBe(report);
   });
 
-  test('actionlint recognizes every configured custom label and watches its configuration', () => {
-    const config = loadYaml(readFileSync(join(root, '.github/actionlint.yaml'), 'utf8')) as { 'self-hosted-runner': { labels: string[] } };
-    expect(config['self-hosted-runner'].labels.sort()).toEqual([small, report, pooled, normal, heavy, arm].sort());
+  test('actionlint watches its configuration', () => {
     const workflow = loadYaml(readFileSync(join(root, '.github/workflows/actionlint.yml'), 'utf8')) as { on: Record<string, { paths: string[] }> };
     for (const event of ['push', 'pull_request']) expect(workflow.on[event].paths).toContain('.github/actionlint.yaml');
   });

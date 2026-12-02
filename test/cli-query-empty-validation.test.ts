@@ -34,7 +34,7 @@ describe('`gbrain query ""` exits 1 with the validation message', () => {
     const { stderr, status } = runCli(['query', '']);
     expect(status).toBe(1);
     expect(stderr).toContain('query requires either `query` (text) or `image` (base64 bytes)');
-    expect(stderr).toContain('Try: gbrain query "alice meeting notes"');
+    expect(stderr).toContain('Try: gbrain query "alice-example meeting notes"');
   });
 
   test('whitespace-only string', () => {
@@ -47,5 +47,14 @@ describe('`gbrain query ""` exits 1 with the validation message', () => {
     const { stderr, status } = runCli(['query']);
     expect(status).toBe(1);
     expect(stderr).toContain('query requires either `query` (text) or `image` (base64 bytes)');
+  });
+
+  test('an empty query with --json writes one structured refusal', () => {
+    const { stdout, status } = runCli(['query', '', '--json']);
+    expect(status).toBe(1);
+    expect(JSON.parse(stdout)).toMatchObject({
+      code: 'invalid_params',
+      message: expect.stringContaining('query requires either'),
+    });
   });
 });

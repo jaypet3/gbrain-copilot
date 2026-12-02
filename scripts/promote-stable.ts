@@ -68,6 +68,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { upgradeSummary } from '../src/core/upgrade-summary.ts';
+import { DEFAULT_BRANCH } from '../src/core/repo-coordinates.ts';
 import { judgeCanary, parseCanaryPosters, readCanaryStatuses } from './stable-canary.ts';
 import { judgeMatrixRun, MATRIX_RECEIPT_ARTIFACT, type BreakIssue, type MatrixReceipt, type MatrixRunRow } from './stable-matrix.ts';
 
@@ -222,7 +223,7 @@ export function scheduleAuthorized(env: NodeJS.ProcessEnv, repo: string): boolea
 }
 
 /** The branch release.yml mints release tags from; a scheduled promotion only takes a release whose commit is on it. */
-export const RELEASE_BRANCH_REF = 'refs/remotes/origin/master';
+export const RELEASE_BRANCH_REF = `refs/remotes/origin/${DEFAULT_BRANCH}`;
 
 export async function onReleaseBranch(deps: PromoteDeps, commit: string): Promise<boolean> {
   return (await deps.git(['merge-base', '--is-ancestor', commit, RELEASE_BRANCH_REF])).code === 0;
@@ -462,7 +463,7 @@ export async function promote(deps: PromoteDeps, inputs: PromoteInputs): Promise
   if (!(await refExists(deps, `${releaseRef}^{commit}`))) throw new Refusal(`There is no release tag v${version}; promote a version release.yml has already published.`);
   const commit = await gitOut(deps, ['rev-parse', `${releaseRef}^{commit}`], `Could not resolve ${releaseRef}; re-run this workflow.`);
   const tree = await gitOut(deps, ['rev-parse', `${releaseRef}^{tree}`], `Could not resolve the tree of ${releaseRef}; re-run this workflow.`);
-  if (deps.scheduled && !(await onReleaseBranch(deps, commit))) throw new Refusal(`v${version} (${commit}) is not on master; the scheduled check only promotes a release minted from master, so a maintainer decides on this one.`);
+  if (deps.scheduled && !(await onReleaseBranch(deps, commit))) throw new Refusal(`v${version} (${commit}) is not on ${DEFAULT_BRANCH}; the scheduled check only promotes a release minted from the default branch, so a maintainer decides on this one.`);
   const taggedVersion = (await deps.git(['show', `${releaseRef}:VERSION`])).stdout.trim();
   if (taggedVersion !== version) throw new Refusal(`v${version}'s VERSION file says "${taggedVersion || 'nothing'}"; promote a tag release.yml minted for its own VERSION.`);
   let release: { draft?: boolean; id?: unknown };

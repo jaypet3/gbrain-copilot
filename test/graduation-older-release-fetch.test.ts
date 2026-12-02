@@ -41,7 +41,7 @@ function hungOriginEnv(): Record<string, string> {
 }
 
 async function probe(call: string): Promise<{ settled: boolean; code: number | null; stderr: string; ms: number }> {
-  const script = `import { olderReleaseBinary, previousReleaseTags } from './test/helpers/graduation-e2e.ts';\n${call};`;
+  const script = `import { olderReleaseCommand, previousReleaseTags } from './test/helpers/graduation-e2e.ts';\n${call};`;
   const started = Date.now();
   const child = Bun.spawn([process.execPath, '-e', script], { cwd: REPO, env: hungOriginEnv(), stdout: 'pipe', stderr: 'pipe' });
   const killer = setTimeout(() => child.kill('SIGKILL'), OUTER_BOUND_MS);
@@ -61,7 +61,7 @@ describe('graduation older-release helper against an origin that accepts and nev
   }, OUTER_BOUND_MS + 10_000);
 
   test('fetching an uncached release tag gives up on its bound, retries, and names the timeout', async () => {
-    const r = await probe("olderReleaseBinary('v0.0.0.1', { timeoutMs: 1_500, attempts: 2 })");
+    const r = await probe("olderReleaseCommand('v0.0.0.1', { timeoutMs: 1_500, attempts: 2 })");
     expect(r.settled).toBe(true);
     expect(r.code).not.toBe(0);
     expect(r.stderr).toMatch(/git fetch .*v0\.0\.0\.1.*failed 2 time\(s\).*timed out after 1\.5s/);

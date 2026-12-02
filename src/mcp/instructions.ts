@@ -19,7 +19,6 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { GBrainConfig } from '../core/config.ts';
 import type { ReadinessEntry } from '../core/readiness.ts';
-import { DEFAULT_BRANCH, GITHUB_URL } from '../core/repo-coordinates.ts';
 import { buildAmbientWritebackSection } from '../core/facts/writeback-instructions.ts';
 import type { AmbientWritebackOpts } from '../core/facts/writeback-instructions.ts';
 import { readEntityReferencesConfig } from '../core/entity-references-config.ts';
@@ -153,7 +152,7 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   // GBRA-219: after the governing rule, so it never pushes that rule past the 2,048 characters capped harnesses read; the tool's description carries the trigger phrases too.
   if (c('memory_conversation_mode')) out.push('If the user asks to save everything from here, or to stop saving, call `memory_conversation_mode` and follow its rule.');
   out.push(`When you need this connection's effective permissions or setup readiness, read gbrain://capabilities${c('whoami') ? ' (or `whoami`)' : ''}. A full tool surface does not imply administrative or delegation authority. Missing capabilities require an explicit host grant.`);
-  out.push(`MCP admin scope does not authorize the owner dashboard or client management. For an admin login link, client registration, setup instructions, permission edits, token invalidation, revocation, or deletion, use the mcp-access skill when available, or ${GITHUB_URL}/blob/${DEFAULT_BRANCH}/docs/mcp/ADMIN.md directly. Ask the server-hosting harness or a separately authorized administrator to use gbrain mcp admin with the configured server URL and its protected owner credential. Native OAuth clients initiate their own PKCE connection; preserve oauth_request when requesting a login link, and never fetch a generated single-use login link before delivering it to the owner.`);
+  out.push('MCP admin scope does not authorize the owner dashboard or client management. For an admin login link, client registration, setup instructions, permission edits, token invalidation, revocation, or deletion, use the mcp-access skill when available, or https://github.com/garrytan/gbrain/blob/master/docs/mcp/ADMIN.md directly. Ask the server-hosting harness or a separately authorized administrator to use gbrain mcp admin with the configured server URL and its protected owner credential. Native OAuth clients initiate their own PKCE connection; preserve oauth_request when requesting a login link, and never fetch a generated single-use login link before delivering it to the owner.');
   if (c('join_brain') && c('sync_brain_skills')) {
     out.push('If this installation has an owner-approved shared-skills follow policy and join_brain permission, enroll once, retain the returned installation identity and epoch, and use sync_brain_skills before choosing a shared skill. Follow authorized updates in the parent as well as child harnesses; do not reuse an old local copy silently. A fetched or installed file is not proof of native activation. Report required native enablement or restart steps and never claim an advisory router enforces freshness.');
   }

@@ -415,7 +415,7 @@ jobs:
     # PGLite crashes every seam of every sequence, four runs at a time on 8 vCPUs: at two on 4 vCPUs it ran
     # 651 s plus a 115 s replay, the longest lane of a full Test run (46450912014, GST-4399). Postgres keeps two
     # on 4. The plan is fixed before any crash runs, so the width changes only the wall clock (#8036).
-    runs-on: ${{ matrix.engine == 'pglite' && 'ubuntu-latest' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false

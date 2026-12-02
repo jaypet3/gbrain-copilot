@@ -57,6 +57,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_BRANCH } from '../src/core/repo-coordinates.ts';
 import {
   authorize, compareVersions, currentStable, DOCS, onReleaseBranch, processDeps, promote, readPriorRecord, refExists, Refusal, requireSoakWorkflow, scheduleAuthorized, STABLE_REF,
   type PromoteDeps, type Promotion,
@@ -201,7 +202,7 @@ export async function daily(deps: DailyDeps): Promise<DailyResult> {
     const version = tag.replace(/^v/, '');
     if (!VERSION_RE.test(version) || compareVersions(version, current.version) <= 0) continue;
     const commit = await ok(deps, ['rev-parse', `refs/tags/${tag}^{commit}`]);
-    if (!(await onReleaseBranch(deps, commit))) { deps.log(`[stable-daily] skipping ${tag}: ${commit} is not on master.`); continue; }
+    if (!(await onReleaseBranch(deps, commit))) { deps.log(`[stable-daily] skipping ${tag}: ${commit} is not on ${DEFAULT_BRANCH}.`); continue; }
     if (published.knownBad.includes(version)) { deps.log(`[stable-daily] skipping ${tag}: stable.json lists it as known bad (withdrawn).`); continue; }
     const blocked = published.notPromotable.find(e => e.version === version);
     if (blocked) { deps.log(`[stable-daily] skipping ${tag}: stable.json lists it as not promotable (${blocked.reason}; fixed in v${blocked.fixed_in}).`); continue; }
@@ -251,7 +252,7 @@ export async function daily(deps: DailyDeps): Promise<DailyResult> {
   deps.log(`[stable-daily] reason: ${reason}.`);
 
   const matrixFile = MATRIX_WORKFLOW.split('/').at(-1);
-  const matrixRuns = (((await deps.ghApi(`repos/${deps.repo}/actions/workflows/${matrixFile}/runs?branch=master&per_page=100`)) as { workflow_runs?: MatrixRunRow[] }).workflow_runs ?? []).filter(isGateRun);
+  const matrixRuns = (((await deps.ghApi(`repos/${deps.repo}/actions/workflows/${matrixFile}/runs?branch=${DEFAULT_BRANCH}&per_page=100`)) as { workflow_runs?: MatrixRunRow[] }).workflow_runs ?? []).filter(isGateRun);
   const receipts = new Map<number, MatrixReceipt | null>();
   /** The newest completed gate run whose receipt tests this release, or null. */
   const matrixRunFor = async (version: string): Promise<{ run: MatrixRunRow; receipt: MatrixReceipt | null } | null> => {
@@ -262,7 +263,7 @@ export async function daily(deps: DailyDeps): Promise<DailyResult> {
     return null;
   };
   const activeMatrix = matrixRuns.find(r => r.status !== 'completed');
-  const dispatchMatrix = (version: string) => deps.ghPost(`repos/${deps.repo}/actions/workflows/${matrixFile}/dispatches`, { ref: 'master', inputs: { candidate: `v${version}` } });
+  const dispatchMatrix = (version: string) => deps.ghPost(`repos/${deps.repo}/actions/workflows/${matrixFile}/dispatches`, { ref: DEFAULT_BRANCH, inputs: { candidate: `v${version}` } });
 
   const runs = ((await deps.ghApi(`repos/${deps.repo}/actions/workflows/${soakPath.split('/').at(-1)}/runs?per_page=100`)) as { workflow_runs?: SoakRunRow[] }).workflow_runs ?? [];
   const runsByTree = new Map<string, SoakRunRow[]>();

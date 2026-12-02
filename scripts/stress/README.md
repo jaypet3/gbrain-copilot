@@ -119,7 +119,7 @@ shards.
   35-minute job timeout (Test run 44139096116).
   GitHub refuses a job matrix over 256 entries, so a plan past 256 shards is
   re-planned at a 30-minute budget without changing the files or iteration
-  counts (40-minute job timeout), and a plan still past 256 fails the
+  counts (65-minute job timeout for the repacked shards), and a plan still past 256 fails the
   plan job with a named error; `max-parallel: 12` keeps a large PR from
   starving other jobs. Shard jobs record results and exit 0 on test
   failures; the result job decides, so a planned iteration without a receipt

@@ -10,6 +10,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, write
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
+import { GITHUB_REPO, GITHUB_URL } from '../../src/core/repo-coordinates.ts';
 import { startGithubFixture, type FixtureHandle } from './github-fixture.ts';
 import { StdioMcp } from './mcp-probe.ts';
 import { diffCatalog, diffContent, type Difference, type Snapshot } from './snapshot.ts';
@@ -74,6 +75,24 @@ function stubBin(dir: string, log: string): void {
   write('loginctl', 'exit 1');
 }
 
+async function repairFixtureLegacyLock(
+  home: string,
+  harnessRoot: string,
+  run: (name: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string }>,
+): Promise<boolean> {
+  const dataDir = join(home, '.gbrain', 'brain.pglite');
+  if (!existsSync(join(dataDir, '.gbrain-lock'))) return false;
+  const repair = [process.execPath, join(harnessRoot, 'src', 'cli.ts'), 'pglite-repair', '--legacy-lock', '--path', dataDir, '--json'];
+  const preview = await run('legacy-lock-preview', [...repair, '--dry-run']);
+  const hash: unknown = parseJson(preview.stdout)?.plan_hash;
+  if (preview.code !== 0 || typeof hash !== 'string') throw new Error('the stopped fixture lock could not be previewed: ' + preview.stderr);
+  const applied = await run('legacy-lock-repair', [...repair, '--yes', '--expect', hash]);
+  if (applied.code !== 0 || existsSync(join(dataDir, '.gbrain-lock'))) {
+    throw new Error('the stopped fixture lock was not cleared: ' + applied.stderr);
+  }
+  return true;
+}
+
 export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> {
   const id = cellId(spec);
   const dir = join(spec.workDir, id);
@@ -97,7 +116,7 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
     source: spec.harnessRoot, mirrorDir: join(dir, 'mirror.git'), archiveDir: join(spec.cacheDir, 'archives'), certDir: join(spec.cacheDir, 'certs'),
     forward: mock ? { 'api.voyageai.com': mock.url } : {},
   });
-  writeFileSync(join(dir, 'gitconfig'), '[url "' + fx.mirror + '"]\n\tinsteadOf = https://github.com/garrytan/gbrain\n[user]\n\tname = upgrade-matrix\n\temail = upgrade-matrix@example.invalid\n[init]\n\tdefaultBranch = main\n');
+  writeFileSync(join(dir, 'gitconfig'), `[url "${fx.mirror}"]\n\tinsteadOf = ${GITHUB_URL}\n[user]\n\tname = upgrade-matrix\n\temail = upgrade-matrix@example.invalid\n[init]\n\tdefaultBranch = main\n`);
 
   let databaseUrl: string | undefined;
   const dbName = 'um_' + createHash('sha1').update(id + process.pid + started).digest('hex').slice(0, 16);
@@ -113,11 +132,18 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
   };
 
   let logSeq = 0;
-  const run = async (name: string, cmd: string[], opts: { stdin?: string; timeoutMs?: number; check?: Check; extraEnv?: Record<string, string> } = {}) => {
+  const run = async (name: string, cmd: string[], opts: { stdin?: string; timeoutMs?: number; check?: Check; extraEnv?: Record<string, string>; detachedLog?: boolean } = {}) => {
     const t = Date.now();
     const log = join(logs, String(++logSeq).padStart(2, '0') + '-' + name.replace(/[^a-z0-9-]+/gi, '_') + '.log');
-    const proc = Bun.spawn(cmd, { cwd: home, env: { ...env, ...opts.extraEnv }, stdin: opts.stdin !== undefined ? new Blob([opts.stdin]) : 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: opts.timeoutMs ?? 300_000, killSignal: 'SIGKILL' });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    // A detached legacy supervisor inherits stderr. A pipe here never gets EOF.
+    const stderrPath = join(logs, `${name}.stderr.log`);
+    const proc = Bun.spawn(cmd, { cwd: home, env: { ...env, ...opts.extraEnv }, stdin: opts.stdin !== undefined ? new Blob([opts.stdin]) : 'ignore', stdout: 'pipe', stderr: opts.detachedLog ? Bun.file(stderrPath) : 'pipe', timeout: opts.timeoutMs ?? 300_000, killSignal: 'SIGKILL' });
+    const [stdout, pipedStderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      typeof proc.stderr === 'number' ? '' : new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    const stderr = opts.detachedLog ? readFileSync(stderrPath, 'utf8') : pipedStderr;
     writeFileSync(log, '$ ' + cmd.join(' ') + '\n[exit ' + code + ' after ' + (Date.now() - t) + ' ms]\n--- stdout\n' + stdout + '\n--- stderr\n' + stderr);
     const step: Step = { name, ok: code === 0, ms: Date.now() - t, exit: code, log: log.slice(dir.length + 1) };
     if (code !== 0) step.detail = (stderr.trim() || stdout.trim()).split('\n').slice(-6).join('\n').slice(0, 800);
@@ -142,8 +168,8 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
   };
 
   const processes: { serve: StdioMcp | null; supervisor: boolean } = { serve: null, supervisor: false };
-  const startServe = async (label: string, cli: string[] = ['gbrain']): Promise<string | null> => {
-    const proc = Bun.spawn([...cli, 'serve'], { cwd: home, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+  const startServe = async (label: string, cli: string[] = ['gbrain'], args: string[] = []): Promise<string | null> => {
+    const proc = Bun.spawn([...cli, 'serve', ...args], { cwd: home, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
     const client = new StdioMcp(proc as never);
     processes.serve = client;
     const t = Date.now();
@@ -165,7 +191,7 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
   try {
     // ── 1. old release, installed and seeded as a user would ──────────────
     fx.setRefs({ HEAD: spec.from.sha, 'latest-stable': spec.from.sha, stable: spec.from.sha, [spec.from.tag]: spec.from.sha });
-    const install = await run('install-old', ['bun', 'install', '-g', 'github:garrytan/gbrain'], { timeoutMs: 600_000, check: 'setup' });
+    const install = await run('install-old', ['bun', 'install', '-g', `github:${GITHUB_REPO}`], { timeoutMs: 600_000, check: 'setup' });
     const oldVersion = install.code === 0 ? (await gbrain('version-old', ['--version'], { check: 'setup' })).stdout.trim() : '';
     if (install.code === 0 && !oldVersion.endsWith(spec.from.version)) fail('setup', 'installed ' + oldVersion + ', expected ' + spec.from.version);
     if (failures.length) throw new SetupError();
@@ -184,8 +210,18 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
     await gbrain('init', initArgs, { check: 'setup', timeoutMs: 600_000 });
     if (failures.length) throw new SetupError();
 
-    for (const page of SEED_PAGES) await gbrain('seed-put-' + page.slug.split('/')[1], ['put', page.slug], { stdin: page.body, check: 'setup' });
-    await gbrain('seed-remember', ['remember', 'Alice Example reviews storage designs on Tuesdays', '--entity', 'people/alice-example', '--provenance', 'upgrade-matrix seed'], { check: 'setup' });
+    const discovery = await gbrain('tools-old', ['--tools-json'], { check: 'setup' });
+    if (discovery.code !== 0) throw new SetupError();
+    const tools: unknown = JSON.parse(discovery.stdout);
+    if (!Array.isArray(tools)) throw new Error('the old release did not return a tool list');
+    const hasRemember = tools.some((tool: unknown) => typeof tool === 'object' && tool !== null && 'name' in tool && tool.name === 'remember');
+    for (const page of SEED_PAGES) {
+      const body = !hasRemember && page.slug === 'people/alice-example'
+        ? page.body.replace('<!--- gbrain:facts:end -->', '| 3 | Reviews storage designs on Tuesdays | fact | 0.9 | world | medium | 2026-01-05 | | upgrade-matrix seed | |\n<!--- gbrain:facts:end -->')
+        : page.body;
+      await gbrain('seed-put-' + page.slug.split('/')[1], ['put', page.slug], { stdin: body, check: 'setup' });
+    }
+    if (hasRemember) await gbrain('seed-remember', ['remember', 'Alice Example reviews storage designs on Tuesdays', '--entity', 'people/alice-example', '--provenance', 'upgrade-matrix seed'], { check: 'setup' });
     const doomed = await gbrain('seed-put-deleted', ['put', DELETED_SLUG], { stdin: '# To be deleted\n\nThis page is soft-deleted before the upgrade.\n', check: 'setup' });
     const revision = parseJson(doomed.stdout)?.revision;
     await gbrain('seed-delete', ['delete', DELETED_SLUG, ...(typeof revision === 'string' ? ['--expected-revision', revision] : [])], { check: 'setup' });
@@ -202,13 +238,44 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
     const oldServeVersion = await startServe('old');
     if (oldServeVersion !== spec.from.version) { fail('setup', 'the old serve did not answer MCP as ' + spec.from.version + ' (got ' + oldServeVersion + ')'); throw new SetupError(); }
     if (spec.engine === 'postgres') {
-      const sup = await gbrain('supervisor-start-old', ['jobs', 'supervisor', 'start', '--detach', '--json'], { timeoutMs: 120_000, check: 'setup' });
+      const sup = await gbrain('supervisor-start-old', ['jobs', 'supervisor', 'start', '--detach', '--json'], { timeoutMs: 120_000, check: 'setup', detachedLog: true });
       processes.supervisor = sup.code === 0;
       if (failures.length) throw new SetupError();
+      await waitForWorkerHeartbeat();
     }
     const oldServe = processes.serve!;
 
     // ── 2. the old release's own updater, seeing only the candidate ───────
+    const help = await gbrain('upgrade-help-old', ['upgrade', '--help'], { check: 'setup' });
+    if (help.code !== 0) throw new SetupError();
+    const updaterRestarts = help.stdout.includes('--restart-only');
+    if (!updaterRestarts) {
+      // Older updaters need the same graceful stop a user performs before upgrading.
+      if (processes.supervisor) {
+        const stopped = await gbrain('supervisor-stop-old', ['jobs', 'supervisor', 'stop'], { check: 'setup' });
+        if (stopped.code !== 0) throw new SetupError();
+        processes.supervisor = false;
+      }
+      await oldServe.close(30_000);
+      if (oldServe.proc.exitCode !== 0) throw new Error('the old MCP server did not stop cleanly before the upgrade');
+      const remaining = gbrainPids(home);
+      if (remaining.length) {
+        // A legacy supervisor may have exited without reaping its fixture worker.
+        for (const pid of remaining) {
+          try { process.kill(pid, 'SIGTERM'); }
+          catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+          }
+        }
+        for (let attempts = 0; gbrainPids(home).length && attempts < 120; attempts++) await Bun.sleep(250);
+        const stillRunning = gbrainProcessesFor(home);
+        if (stillRunning.length) throw new Error('legacy fixture processes did not stop: ' + stillRunning.join('; '));
+        receipt.legacy_workers_drained = remaining.length;
+      }
+      receipt.legacy_process_handoff = 'stopped before upgrade';
+      if (spec.engine === 'pglite') receipt.legacy_lock_repaired = await repairFixtureLegacyLock(home, spec.harnessRoot, run);
+    }
+
     fx.setRefs(upgradeRefs(spec.from, spec.candidate));
     const switchedAt = fx.requests.length;
     let up = await gbrain('upgrade', ['upgrade'], { timeoutMs: 900_000 });
@@ -228,7 +295,7 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
     const newVersion = (await gbrain('version-new', ['--version'])).stdout.trim();
     const tree = compareInstalledTree(spec.harnessRoot, spec.candidate.sha, installDir());
     const lock = readFileSync(join(bunDir, 'install', 'global', 'bun.lock'), 'utf8');
-    const lockSha = /"gbrain@github:garrytan\/gbrain#([0-9a-f]{7,40})"/.exec(lock)?.[1] ?? null;
+    const lockSha = new RegExp(`"gbrain@github:${GITHUB_REPO}#([0-9a-f]{7,40})"`).exec(lock)?.[1] ?? null;
     receipt.installed = { old_version: oldVersion, new_version: newVersion, lock_sha: lockSha, tree_files: tree.checked, tree_mismatches: tree.mismatches.slice(0, 20), tree_missing: tree.missing.slice(0, 20) };
     if (!newVersion.endsWith(spec.candidate.version)) fail('installed_build', 'gbrain --version says ' + newVersion + ', expected ' + spec.candidate.version);
     if (!lockSha || !spec.candidate.sha.startsWith(lockSha)) fail('installed_build', 'bun.lock pins ' + lockSha + ', expected ' + spec.candidate.sha.slice(0, 7));
@@ -244,16 +311,25 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
       await oldServe.close();
     }
     processes.serve = null;
-    const newServeVersion = await startServe('new');
+    const member = 'upgrade-matrix-owner';
+    await gbrain('fixture-member', ['access', 'member', 'add', member], { check: 'serve' });
+    await gbrain('fixture-owner', ['access', 'owner', 'set', member], { check: 'serve' });
+    await gbrain('legacy-text-projections', ['projections', 'drain', '--json'], { check: 'serve' });
+    const newServeVersion = await startServe('new', ['gbrain'], ['--stdio-member', member]);
     if (newServeVersion !== spec.candidate.version) fail('serve', 'the restarted serve reports ' + newServeVersion + ', expected ' + spec.candidate.version);
     else {
       try {
-        const hits = await processes.serve!.callTool('search', { query: SEED_WORD });
-        if (!hits.includes('upgrade-matrix-alpha')) fail('serve', 'MCP search for the seed word did not return the seeded page');
-        note('serve-search', true);
+        const hits = await processes.serve!.callTool('search', { query: SEED_WORD, source_id: 'default' });
+        const found = hits.includes('upgrade-matrix-alpha');
+        if (!found) fail('serve', 'MCP search for the seed word did not return the seeded page: ' + hits.slice(0, 400));
+        note('serve-search', found);
       } catch (e) { fail('serve', String(e)); }
     }
     if (spec.engine === 'postgres') {
+      if (!updaterRestarts) {
+        const sup = await gbrain('supervisor-start-new', ['jobs', 'supervisor', 'start', '--detach', '--json'], { timeoutMs: 120_000, check: 'one_build', detachedLog: true });
+        processes.supervisor = sup.code === 0;
+      }
       if (processes.supervisor) await waitForWorkerHeartbeat();
       const doc = await gbrain('doctor-processes', ['doctor', '--json'], { timeoutMs: 300_000 });
       const skew = parseJson(doc.stdout)?.checks?.find((c: any) => c.name === 'runtime_build_skew');
@@ -265,6 +341,10 @@ export async function runCell(spec: CellSpec): Promise<Record<string, unknown>> 
     if (leftovers.length) fail('one_build', 'gbrain processes still running for this brain after stopping serve and the supervisor: ' + leftovers.join('; '));
 
     // ── 5. migrations, schema head, doctor ─────────────────────────────────
+    // The repo-less fixture deliberately has no shared-skills checkout.
+    if (spec.brain === 'repo-less') {
+      await gbrain('shared-skills-repo-less', ['sources', 'shared-skills', 'default', 'off'], { check: 'apply_migrations' });
+    }
     await gbrain('apply-migrations', ['apply-migrations', '--yes', '--non-interactive'], { timeoutMs: 900_000, check: 'apply_migrations' });
     const doctor = await gbrain('doctor', DOCTOR_ARGV, { timeoutMs: 300_000 });
     const report = parseJson(doctor.stdout);

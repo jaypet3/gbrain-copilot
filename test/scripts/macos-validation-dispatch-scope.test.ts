@@ -90,13 +90,13 @@ describe('macos-validation.yml: the dispatch gate step', () => {
   };
   const work = join(fixture, 'work');
   for (const file of profile.skippable.scripts) { mkdirSync(dirname(join(work, file)), { recursive: true }); copyFileSync(join(root, file), join(work, file)); }
-  git(work, 'init', '-q', '-b', 'master');
+  git(work, 'init', '-q', '-b', 'main');
   git(work, 'add', '.');
   git(work, 'commit', '-q', '-m', 'base');
   git(fixture, 'clone', '-q', '--bare', work, 'origin.git');
   git(work, 'remote', 'add', 'origin', join(fixture, 'origin.git'));
   const files = (list: string[]) => `printf '%s\\t\\n' ${list.map(f => `'${f}'`).join(' ')}`;
-  const pr = (changed: number, head = 'abc', base = 'master') => `echo '${JSON.stringify({ head: { sha: head }, changed_files: changed, base: { ref: base } })}'`;
+  const pr = (changed: number, head = 'abc', base = 'main') => `echo '${JSON.stringify({ head: { sha: head }, changed_files: changed, base: { ref: base } })}'`;
 
   const exec = (env: Record<string, string>, gh: { pulls?: string; pr?: string; files?: string } = {}) => {
     const dir = mkdtempSync(join(tmpdir(), 'gbrain-macos-validation-gh-'));
@@ -136,7 +136,7 @@ describe('macos-validation.yml: the dispatch gate step', () => {
     expect(exec({}, { files: 'exit 1' })).toEqual(ran); // an unreadable file list
   });
 
-  test('a gate input whose branch copy differs from master\'s runs the jobs', () => {
+  test('a gate input whose branch copy differs from main\'s runs the jobs', () => {
     for (const file of profile.skippable.scripts) {
       appendFileSync(join(work, file), '\n');
       git(work, 'commit', '-q', '-am', `branch edits ${file}`);

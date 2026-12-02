@@ -600,14 +600,13 @@ async function runSharedOperation(command: string, subArgs: string[], cliOpts: C
   // NOT supplied. The runtime altRequired check below overrides the
   // generic required-flag check for that op.
   const queryHasAlt = op.name === 'query' && typeof params.image === 'string' && params.image.length > 0;
-  // `query` is required:false (image is the alternative entry point), so a
-  // missing or blank positional sails past the required check below and the
-  // handler's throw was clobbered to exit 0. Validate at the CLI layer; MCP
-  // keeps the shared handler's structured error.
+  // `query` is optional with --image; reject blank text before connecting.
   if (op.name === 'query' && !queryHasAlt
       && (params.query === undefined
         || (typeof params.query === 'string' && params.query.trim().length === 0))) {
-    console.error('query requires either `query` (text) or `image` (base64 bytes). Try: gbrain query "alice meeting notes"');
+    const message = 'query requires either `query` (text) or `image` (base64 bytes).';
+    const hint = 'Try: gbrain query "alice-example meeting notes"';
+    writeCliError(usageError(message, hint), command);
     process.exit(1);
   }
   for (const [key, def] of Object.entries(op.params)) {

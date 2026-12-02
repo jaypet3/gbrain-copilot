@@ -1,6 +1,5 @@
 /**
- * Engine graduation versus every other client of the brain: older released
- * binaries, a `gbrain serve` respawned mid-copy, a resident serve that must
+ * Engine graduation versus older releases, a `gbrain serve` respawned mid-copy, a resident serve that must
  * hand the source over, and stale CLI or MCP configurations after cutover.
  *
  * Protects: §3.3 and §6.4 of the plan plus §13 CEO/DX (tombstone, marker
@@ -11,8 +10,8 @@
  * - In the rename-to-tombstone window an older release can create a stray
  *   brain; the next `--resume` refuses with `graduation_split_brain` and the
  *   target stays non-authoritative.
- * - A write by an older release in a lock gap before the tombstone reaches
- *   the target on resume (source digests re-checked).
+ * - An older write in the lock gap is either refused by the writer
+ *   coordinator or preserved on the target during resume.
  * - An older release configured with the target URL cannot write while the
  *   target is fenced (copying, and between verify and cutover).
  * - A respawned stdio or HTTP serve exits with `graduation_in_progress`,
@@ -22,24 +21,24 @@
  * Serve processes and stale clients run in graduation-clients-serve.test.ts
  * (shared steps: test/helpers/graduation-clients-cases.ts).
  * Not covered elsewhere: these are the only multi-process client tests.
- * Older binaries are built once per tag (test/helpers/graduation-e2e.ts
- * `olderReleaseBinary`, cached under GBRAIN_OLDER_RELEASE_DIR).
+ * Older releases are installed once per tag by `olderReleaseCommand`.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  codeOf, custodyPaths, DATABASE_URL, digestChanges, fixOf, gbrain, graduationTest, olderReleaseBinary,
+  codeOf, custodyPaths, DATABASE_URL, digestChanges, fixOf, gbrain, graduationTest, olderReleaseCommand,
   previousReleaseTags, release, startGbrain, stateDigest, waitForEvent, type GbrainResult,
 } from '../helpers/graduation-e2e.ts';
 import { closeCases, fresh, staleHome } from '../helpers/graduation-clients-cases.ts';
 import { configuredEngine, expectGraduated, planAndRun, targetRowState, withTarget } from '../helpers/graduation-scenarios.ts';
 
-let older: { tag: string; binary: string }[] = [];
+type Command = ReturnType<typeof olderReleaseCommand>;
+let older: { tag: string; command: Command }[] = [];
 let olderError: string | null = null;
 
 beforeAll(() => {
-  try { older = previousReleaseTags(2).map(tag => ({ tag, binary: olderReleaseBinary(tag) })); }
+  try { older = previousReleaseTags(2).map(tag => ({ tag, command: olderReleaseCommand(tag) })); }
   catch (error) { olderError = String(error); }
 }, 900_000);
 
@@ -47,11 +46,11 @@ afterAll(closeCases);
 
 /** The Tombstone contract written by hand (O_EXCL, 0600, fsync file + parent), for the pre-integration half. */
 
-async function olderRun(binary: string, home: string, argv: string[], stdin?: string): Promise<GbrainResult> {
-  return gbrain(argv, { home, binary, stdin, timeoutMs: 120_000 });
+async function olderRun([binary, ...prefix]: Command, home: string, argv: string[], stdin?: string): Promise<GbrainResult> {
+  return gbrain([...prefix, ...argv], { home, binary, stdin, timeoutMs: 120_000 });
 }
 
-describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
+describe.skipIf(!DATABASE_URL)('graduation: older releases', () => {
   test('older releases refuse a tombstoned path and never create a data dir there', async () => {
     expect(olderError).toBeNull();
     expect(older.length).toBe(2);
@@ -63,9 +62,9 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
     const retained = custodyPaths(c.fx.dataDir).graduated;
     expect(retained.length).toBe(1);
     const retainedBefore = await stateDigest(retained[0]);
-    for (const { tag, binary } of older) {
+    for (const { tag, command } of older) {
       for (const [argv, stdin] of [[['query', 'acme'], undefined], [['put', 'notes/older-write', '--source', 'default'], 'older binary write\n']] as const) {
-        const r = await olderRun(binary, home, [...argv], stdin);
+        const r = await olderRun(command, home, [...argv], stdin);
         expect({ tag, argv: argv[0], failed: r.code !== 0 }).toEqual({ tag, argv: argv[0], failed: true });
         expect(`${r.stdout}${r.stderr}`).toMatch(/EEXIST|ENOTDIR|engine_graduated/);
         expect(statSync(c.fx.dataDir).isFile()).toBe(true);
@@ -83,7 +82,7 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
     child.kill('SIGKILL');
     await child.exited;
     const home = staleHome(c);
-    const stray = await olderRun(older[0].binary, home, ['put', 'notes/stray', '--source', 'default'], 'stray brain write\n');
+    const stray = await olderRun(older[0].command, home, ['put', 'notes/stray', '--source', 'default'], 'stray brain write\n');
     const createdStray = custodyPaths(c.fx.dataDir).dataDirIsDirectory;
     const resumed = await gbrain(['migrate', '--resume', '--json'], { home: c.fx.home, timeoutMs: 600_000 });
     if (createdStray) {
@@ -109,8 +108,8 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
     await waitForEvent(c.events, e => e.event === 'paused', child);
     child.kill('SIGKILL');
     await child.exited;
-    for (const { binary } of older) {
-      const r = await olderRun(binary, staleHome(c), ['query', 'acme']);
+    for (const { command } of older) {
+      const r = await olderRun(command, staleHome(c), ['query', 'acme']);
       expect(r.code).not.toBe(0);
       expect(statSync(c.fx.dataDir).isFile()).toBe(true);
     }
@@ -119,7 +118,7 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
   }, 900_000);
 
   for (const boundary of ['verified', 'source_closed'] as const) {
-    graduationTest(`an older-release write to the source in the lock gap after ${boundary} reaches the target on resume`, async () => {
+    graduationTest(`an older-release write after ${boundary} is refused or preserved on the target exactly once`, async () => {
       const c = await fresh(`older-gap-${boundary}`);
       const { argv, env } = await planAndRun(c);
       const child = startGbrain(argv, { home: c.fx.home, env, hooks: { events: c.events, pause: [boundary] } });
@@ -130,13 +129,16 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
       if (boundary === 'source_closed') {
         expect({ code: aware.code, error: codeOf(aware.json) }).toEqual({ code: 1, error: 'graduation_interrupted' });
       }
-      const write = await olderRun(older[0].binary, c.fx.home, ['put', 'notes/lock-gap-write', '--source', 'default'], 'written by an older release in the lock gap\n');
-      expect({ code: write.code, stderr: write.code === 0 ? '' : write.stderr.slice(-1500) }).toEqual({ code: 0, stderr: '' });
+      const write = await olderRun(older[0].command, c.fx.home, ['put', 'notes/lock-gap-write', '--source', 'default'], 'written by an older release in the lock gap\n');
+      if (write.code !== 0) {
+        expect(write.code).toBe(1);
+        expect(write.stderr).toContain('writer_coordinator_required: canonical writer must use the persistence coordinator');
+      }
       const resumed = await gbrain(['migrate', '--resume', '--json'], { home: c.fx.home, timeoutMs: 900_000 });
       expect({ code: resumed.code, stderr: resumed.code === 0 ? '' : resumed.stderr.slice(-3000) }).toEqual({ code: 0, stderr: '' });
       await withTarget(c.target.url, async t => {
         const [row] = await t.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE source_id='default' AND slug='notes/lock-gap-write'`);
-        expect(Number(row.n)).toBe(1);
+        expect(Number(row.n)).toBe(write.code === 0 ? 1 : 0);
       });
       expect(configuredEngine(c.fx).engine).toBe('postgres');
     }, 900_000);
@@ -150,7 +152,7 @@ describe.skipIf(!DATABASE_URL)('graduation: older released binaries', () => {
       const paused = await waitForEvent(c.events, e => e.event === 'paused' && e.ordinal === ordinal, child);
       const before = await stateDigest(join(c.fx.dir, 'nonexistent'), c.target.url);
       const probeHome = join(c.fx.dir, `older-target-${ordinal}`);
-      const r = await olderRun(older[0].binary, probeHome, ['put', 'notes/fenced', '--source', 'default'], 'must not land\n');
+      const r = await olderRun(older[0].command, probeHome, ['put', 'notes/fenced', '--source', 'default'], 'must not land\n');
       expect({ boundary: paused.boundary, failed: r.code !== 0 }).toEqual({ boundary: paused.boundary, failed: true });
       expect(digestChanges(before, await stateDigest(join(c.fx.dir, 'nonexistent'), c.target.url))).toEqual([]);
       release(c.events, ordinal);

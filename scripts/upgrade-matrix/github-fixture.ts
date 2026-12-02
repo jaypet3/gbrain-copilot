@@ -30,8 +30,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
+import { DEFAULT_BRANCH, GITHUB_REPO } from '../../src/core/repo-coordinates.ts';
 
-export const REPO = 'garrytan/gbrain';
+export const REPO = GITHUB_REPO;
 export const GITHUB_HOSTS = ['api.github.com', 'codeload.github.com', 'raw.githubusercontent.com', 'github.com', 'objects.githubusercontent.com'] as const;
 export const DEFAULT_ALLOW_HOSTS = ['registry.npmjs.org'];
 export const FORWARDABLE_HOSTS = ['api.voyageai.com'] as const;
@@ -48,7 +49,7 @@ export interface FixtureHandle {
   mirror: string;
   requests: FixtureRequest[];
   proxy: ProxyDecision[];
-  /** Point the named refs (HEAD/master, latest-stable, stable, v<x>) at commits; every other ref disappears. */
+  /** Point HEAD, the default branch and the named tags at commits; every other ref disappears. */
   setRefs(refs: Record<string, string>): void;
   refs(): Record<string, string>;
   stop(): void;
@@ -62,7 +63,7 @@ function git(cwd: string, args: string[], input?: string): string {
 export function createMirror(source: string, dir: string): string {
   if (!existsSync(join(dir, 'HEAD'))) {
     mkdirSync(dir, { recursive: true });
-    execFileSync('git', ['init', '--bare', '--quiet', dir]);
+    execFileSync('git', ['init', '--bare', '--quiet', '--initial-branch', DEFAULT_BRANCH, dir]);
     const common = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
     writeFileSync(join(dir, 'objects', 'info', 'alternates'), join(common, 'objects') + '\n');
   }
@@ -85,7 +86,7 @@ export function createCertificates(dir: string): { ca: string; cert: string; key
 }
 
 function refName(ref: string): string {
-  return ref === 'HEAD' || ref === 'master' ? 'refs/heads/master' : 'refs/tags/' + ref;
+  return ref === 'HEAD' || ref === DEFAULT_BRANCH ? `refs/heads/${DEFAULT_BRANCH}` : 'refs/tags/' + ref;
 }
 
 /** The ref and file a fixture-served request names, or null when the fixture does not serve it. */
@@ -138,7 +139,7 @@ export async function startGithubFixture(opts: FixtureOptions): Promise<FixtureH
     const file = join(archives, sha + '.tar.gz');
     if (!existsSync(file)) {
       const tmp = file + '.' + process.pid + '.tmp';
-      execFileSync('git', ['-C', mirror, 'archive', '--format=tar.gz', '--prefix=garrytan-gbrain-' + sha.slice(0, 7) + '/', '-o', tmp, sha]);
+      execFileSync('git', ['-C', mirror, 'archive', '--format=tar.gz', `--prefix=${REPO.replace('/', '-')}-${sha.slice(0, 7)}/`, '-o', tmp, sha]);
       renameSync(tmp, file);
     }
     return file;
@@ -209,8 +210,8 @@ export async function startGithubFixture(opts: FixtureOptions): Promise<FixtureH
     proxy: proxyLog,
     setRefs(refs) {
       const next: Record<string, string> = { ...refs };
-      if (next.master && !next.HEAD) next.HEAD = next.master;
-      if (next.HEAD && !next.master) next.master = next.HEAD;
+      if (next[DEFAULT_BRANCH] && !next.HEAD) next.HEAD = next[DEFAULT_BRANCH]!;
+      if (next.HEAD && !next[DEFAULT_BRANCH]) next[DEFAULT_BRANCH] = next.HEAD;
       const wanted = new Map(Object.entries(next).filter(([ref]) => ref !== 'HEAD').map(([ref, sha]) => [refName(ref), sha]));
       const lines = git(mirror, ['for-each-ref', '--format=%(refname)']).split('\n').filter(r => r && !wanted.has(r)).map(r => 'delete ' + r);
       for (const [ref, sha] of wanted) lines.push('update ' + ref + ' ' + sha);

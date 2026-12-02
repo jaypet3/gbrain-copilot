@@ -62,6 +62,7 @@ describe('gate plan', () => {
     const head = commit(root, { 'test/new.test.ts': "test('new', () => {});\n" });
     const unit = new Map(Array.from({ length: 20 }, (_, i) => [`test/w${i}.test.ts`, (i + 1) * 10_000] as [string, number]));
     const plan = isPlan(planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, { ...weights(), unit }));
+    expect(plan.budgetMs).toBe(12 * 60_000);
     expect(plan.files).toEqual([{ file: 'test/new.test.ts', profile: 'unit', iterations: 10, estimateMs: 10 * (190_000 + 3000) }]);
     expect(plan.shards.map(s => s.items.reduce((n, i) => n + i.count, 0)).sort()).toEqual([1, 3, 3, 3]);
     expect(plan.shards.every(s => s.estimateMs <= 12 * 60_000)).toBe(true);
@@ -74,6 +75,7 @@ describe('gate plan', () => {
     const head = commit(root, Object.fromEntries(files.map(f => [f, "test('n', () => {});\n"])));
     const unit = new Map(files.map(f => [f, 80_000] as [string, number]));
     const plan = isPlan(planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, { ...weights(), unit }));
+    expect(plan.budgetMs).toBe(30 * 60_000);
     expect(plan.shards.length).toBeLessThanOrEqual(256);
     expect(plan.shards.some(s => s.estimateMs > 25 * 60_000)).toBe(true);
     expect(plan.shards.every(s => s.estimateMs <= 30 * 60_000)).toBe(true);

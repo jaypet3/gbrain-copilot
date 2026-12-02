@@ -310,17 +310,17 @@ function cmpVersion(a: number[], b: number[]): number {
 }
 
 /**
- * A compiled binary of an older release, built once per tag into the cache
- * (`GBRAIN_OLDER_RELEASE_DIR`, default ~/.cache/gbrain-older-releases).
- * `GBRAIN_OLDER_RELEASE_BIN_<tag with dots as underscores>` points at a prebuilt one.
+ * The exact older release, cached under GBRAIN_OLDER_RELEASE_DIR. Releases that
+ * predate embedded PGLite assets run from source with their locked dependencies
+ * instead of compiling a binary that cannot open the source database.
+ * GBRAIN_OLDER_RELEASE_BIN_<tag with dots as underscores> supplies a prebuilt executable.
  */
-export function olderReleaseBinary(tag: string, bound: NetworkBound = {}): string {
+export function olderReleaseCommand(tag: string, bound: NetworkBound = {}): [string, ...string[]] {
   const preset = process.env[`GBRAIN_OLDER_RELEASE_BIN_${tag.replace(/\./g, '_')}`];
-  if (preset) return preset;
+  if (preset) return [preset];
   const cache = process.env.GBRAIN_OLDER_RELEASE_DIR || join(process.env.HOME ?? '/tmp', '.cache', 'gbrain-older-releases');
   const tree = join(cache, tag);
   const binary = join(tree, 'bin', 'gbrain');
-  if (existsSync(binary)) return binary;
   const run = (argv: string[], cwd = REPO) => {
     const r = Bun.spawnSync(argv, { cwd, stdout: 'pipe', stderr: 'pipe', timeout: 300_000 });
     if (r.exitCode !== 0) throw new Error(`${argv.join(' ')}: ${r.exitedDueToTimeout ? 'timed out after 300s' : r.stderr.toString().slice(-2000)}`);
@@ -328,7 +328,15 @@ export function olderReleaseBinary(tag: string, bound: NetworkBound = {}): strin
   const local = Bun.spawnSync(['git', '-C', REPO, 'rev-parse', '-q', '--verify', `refs/tags/${tag}`], { stdout: 'pipe', stderr: 'pipe' });
   if (local.exitCode !== 0) networkGit(['fetch', '-q', 'origin', 'tag', tag, '--no-tags'], bound);
   if (!existsSync(tree)) run(['git', 'worktree', 'add', '-q', '--detach', tree, tag]);
-  run([process.execPath, 'install', '--frozen-lockfile', '--ignore-scripts'], tree);
+  const ready = join(tree, '.dependencies-ready');
+  if (!existsSync(ready) || !existsSync(join(tree, 'node_modules'))) {
+    run([process.execPath, 'install', '--frozen-lockfile', '--ignore-scripts'], tree);
+    writeFileSync(ready, '');
+  }
+  if (!existsSync(join(tree, 'src', 'core', 'pglite-embedded-assets.ts'))) {
+    return [process.execPath, '--no-env-file', join(tree, 'src', 'cli.ts')];
+  }
+  if (existsSync(binary)) return [binary];
   run([process.execPath, 'build', '--compile', '--no-compile-autoload-bunfig', '--outfile', 'bin/gbrain', 'src/cli.ts'], tree);
-  return binary;
+  return [binary];
 }

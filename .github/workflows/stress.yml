@@ -44,6 +44,7 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      timeout_minutes: ${{ steps.plan.outputs.timeout_minutes }}
     steps:
       # Full history: the gate diffs against the merge base, the race hunt
       # reads which helpers changed on main since the last night.
@@ -95,8 +96,8 @@ jobs:
     runs-on: ubuntu-latest
     # Gate shards are planned under 12 minutes (30 when a 12-minute plan would exceed
     # GitHub's 256-job matrix limit) and race-hunt shards under 55;
-    # the margin covers checkout, install and the snapshot build.
-    timeout-minutes: ${{ fromJSON(inputs.mode == 'gate' && '40' || '65') }}
+    # Repacked shards need headroom for slow database iterations and setup.
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.timeout_minutes) }}
     strategy:
       fail-fast: false
       # Bounded so a large fix-wave PR queues its shards instead of starving

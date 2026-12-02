@@ -147,8 +147,8 @@ function evaluate(src: string, ctx: Record<string, unknown>): unknown {
   return v;
 }
 
-const runs = (job: any, event_name: string, event: unknown) =>
-  Boolean(evaluate(job.if, { github: { event_name, event, repository: 'garrytan/gbrain' } }));
+const runs = (job: any, event_name: string, event: unknown, repository = 'garrytan/gbrain') =>
+  Boolean(evaluate(job.if, { github: { event_name, event, repository } }));
 
 const labels = (...names: string[]) => names.map((name) => ({ name }));
 const ember = { number: 7, labels: labels('rust-engine'), head: { repo: { full_name: 'garrytan/gbrain' }, sha: 'a'.repeat(40) } };
@@ -167,16 +167,22 @@ const run = (over: Record<string, unknown>) => ({
 });
 
 describe('vorflux-notify.yml triggers and safety', () => {
-  test('pushes and label changes no longer start a run; the digest runs at :05 and :35', () => {
+  test('pushes, label changes and cron do not start a run in the fork', () => {
     const on = WORKFLOW.on;
     expect(on.pull_request_target.types).toEqual(['closed']);
     expect(on.workflow_run.workflows).toEqual(['Test', 'E2E Tests', 'macOS 26 validation']);
     expect(on.workflow_run['branches-ignore']).toEqual(['master', 'gh-readonly-queue/**']);
-    expect(on.schedule).toEqual([{ cron: '5,35 * * * *' }]);
+    expect(on.schedule).toBeUndefined();
     expect(Object.keys(on).sort()).toEqual(
-      ['issue_comment', 'pull_request_review', 'pull_request_review_comment', 'pull_request_target', 'schedule', 'workflow_dispatch', 'workflow_run'].sort(),
+      ['issue_comment', 'pull_request_review', 'pull_request_review_comment', 'pull_request_target', 'workflow_dispatch', 'workflow_run'].sort(),
     );
     expect(WORKFLOW.permissions).toEqual({});
+  });
+
+  test('the fork cannot run either external notifier job', () => {
+    const repository = 'jaypetez/gbrain-copilot';
+    expect(runs(NOTIFY, 'issue_comment', { issue: issueOn(ember), comment: comment('capy-ai[bot]') }, repository)).toBe(false);
+    expect(runs(DIGEST, 'workflow_dispatch', {}, repository)).toBe(false);
   });
 
   test('nothing is checked out, no expression reaches a script, and the hook URL only travels on stdin', () => {

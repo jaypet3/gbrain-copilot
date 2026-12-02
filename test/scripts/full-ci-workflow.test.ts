@@ -255,7 +255,7 @@ describe('full CI on pull requests', () => {
 
   test('E2E never runs on pull_request events; the full-ci label dispatches Test and E2E on a same-repository head', () => {
     expect(e2e.on.pull_request).toBeUndefined();
-    expect(dispatcher.on.pull_request).toEqual({ branches: ['master'], types: ['labeled', 'synchronize', 'reopened'] });
+    expect(dispatcher.on.pull_request).toEqual({ branches: ['main'], types: ['labeled', 'synchronize', 'reopened'] });
     expect(dispatcher.permissions).toEqual({});
     const job = dispatcher.jobs.dispatch!;
     expect(job.permissions).toEqual({ actions: 'write', contents: 'read', 'pull-requests': 'write' });

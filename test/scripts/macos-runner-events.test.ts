@@ -1,7 +1,7 @@
 /**
  * Which events start GitHub's macOS runners in test.yml and native-locks.yml (GST-2926, GST-4289).
  * A pull request's cheap tier starts no macOS job. A full-ci dispatch runs the macOS cells only when its pull
- * request's diff can change macOS behavior (scripts/ci-macos-scope.sh) or the macos input is set. A master push runs
+ * request's diff can change macOS behavior (scripts/ci-macos-scope.sh) or the macos input is set. A main push runs
  * them unless it reuses a full run whose macOS cells all passed, and then runs only the darwin cells of native-locks;
  * the nightly schedule and the merge queue always run them. Evaluates the workflows' own matrix exclude, job if and
  * call-input expressions, and runs the planning job's macOS step against a fake gh.
@@ -98,18 +98,18 @@ describe('macOS jobs by event (GST-2926, GST-4289)', () => {
     expect(call.needs).toContain('macos-scope');
   });
 
-  test('a master push that reuses a run whose macOS cells all passed starts no macOS job and no native lane', () => {
+  test('a main push that reuses a run whose macOS cells all passed starts no macOS job and no native lane', () => {
     expect(security({ event_name: 'push', reuse: 'true', macos: 'skip' })).toEqual(['ubuntu-latest', 'windows-latest']);
     expect(nativeRun({ event_name: 'push', reuse: 'true', macos: 'skip' })).toEqual({});
   });
 
-  test('a master push that reuses a run without passed macOS cells runs the macOS cells alone', () => {
+  test('a main push that reuses a run without passed macOS cells runs the macOS cells alone', () => {
     const e = { event_name: 'push', reuse: 'true', macos: 'run' };
     expect(security(e)).toEqual(['ubuntu-latest', 'macos-26', 'windows-latest']);
     expect(nativeRun(e)).toEqual({ native: ['darwin-arm64', 'darwin-x64'], 'heartbeat-finalize': ['heartbeat-finalize'] });
   });
 
-  test('a macOS-relevant full-ci dispatch, a master push that does not reuse, the nightly and the merge queue run every macOS cell', () => {
+  test('a macOS-relevant full-ci dispatch, a main push that does not reuse, the nightly and the merge queue run every macOS cell', () => {
     for (const e of [{ event_name: 'workflow_dispatch' }, { event_name: 'push', reuse: 'false' }, { event_name: 'push' }, { event_name: 'schedule' }, { event_name: 'merge_group', scope: 'primary' }]) {
       expect(security(e)).toEqual(['ubuntu-latest', 'macos-26', 'windows-latest']);
       expect(darwin({ scope: 'full', ...e })).toEqual(['darwin-arm64', 'darwin-x64']);
@@ -124,9 +124,9 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
   const scopeStep = test_.jobs['macos-scope']!.steps!.find(entry => entry.id === 'macos')!;
   const files = (list: string[]) => `printf '%s\\n' ${list.map(f => `'${f}'`).join(' ')}`;
   /** The pull request as the API returns it; the fake applies the step's own --jq filter to it. */
-  const pr = (head = 'abc', changed = 1, base: string | null = 'master') => `echo '${JSON.stringify({ head: { sha: head }, changed_files: changed, ...(base === null ? {} : { base: { ref: base } }) })}'`;
+  const pr = (head = 'abc', changed = 1, base: string | null = 'main') => `echo '${JSON.stringify({ head: { sha: head }, changed_files: changed, ...(base === null ? {} : { base: { ref: base } }) })}'`;
   /**
-   * Every file gstack-pregate's gateInputsChanged compares with master before it counts a skip line, by its own rule: the
+   * Every file gstack-pregate's gateInputsChanged compares with main before it counts a skip line, by its own rule: the
    * workflow, the profile's scripts, each repository path the `changes` job's block names (a token holding a slash or a
    * script extension) and package.json when the block runs a package script.
    */
@@ -143,7 +143,7 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
     const pkg = /\b(bun|npm|pnpm|yarn)\s+(run\s+)?[\w:-]+/.test(block) ? ['package.json'] : [];
     return [...new Set(['.github/workflows/test.yml', ...scripts, ...named, ...pkg])].filter(f => existsSync(join(root, f)) && statSync(join(root, f)).isFile());
   })();
-  /** A checkout of those files whose origin/master is the same commit, and a second clone that moves master. */
+  /** A checkout of those files whose origin/main is the same commit, and a second clone that moves main. */
   const fixture = mkdtempSync(join(tmpdir(), 'gbrain-ci-macos-repo-'));
   afterAll(() => rmSync(fixture, { recursive: true, force: true }));
   const git = (cwd: string, ...args: string[]) => {
@@ -154,7 +154,7 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
   const work = join(fixture, 'work');
   const upstream = join(fixture, 'upstream');
   for (const file of gateInputs) { mkdirSync(dirname(join(work, file)), { recursive: true }); copyFileSync(join(root, file), join(work, file)); }
-  git(work, 'init', '-q', '-b', 'master');
+  git(work, 'init', '-q', '-b', 'main');
   git(work, 'add', '.');
   git(work, 'commit', '-q', '-m', 'base');
   git(fixture, 'clone', '-q', '--bare', work, 'origin.git');
@@ -206,7 +206,7 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
     expect(run({ EVENT: 'workflow_dispatch' }, { files: 'exit 1' })).toBe('macos=run');
     // A push between the head check and the end of the list: the second read of the pull request differs.
     expect(run({ EVENT: 'workflow_dispatch' }, { pr: `if [ -e "$0.seen" ]; then ${pr('moved')}; else touch "$0.seen"; ${pr()}; fi` })).toBe('macos=run');
-    // A stacked pull request (its base is not master) is scored against its own base, so its diff says nothing for master: run.
+    // A stacked pull request (its base is not main) is scored against its own base, so its diff says nothing for main: run.
     expect(run({ EVENT: 'workflow_dispatch' }, { pr: pr('abc', 1, 'rust-engine/main') })).toBe('macos=run');
     expect(run({ EVENT: 'workflow_dispatch' }, { pr: pr('abc', 1, null) })).toBe('macos=run');
     // A base retargeted while the list was read: the second read differs.
@@ -231,17 +231,17 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
     expect(exec({ EVENT: 'push', REUSE: 'true', SOURCE: '42' }, { jobs: passedJobs() }).skips).toEqual([]);
   });
 
-  test('a dispatch skips only when every gate input gstack compares matches master; one that differs on either side runs the cells', () => {
+  test('a dispatch skips only when every gate input gstack compares matches main; one that differs on either side runs the cells', () => {
     expect(gateInputs.sort()).toEqual(['.github/workflows/native-locks.yml', '.github/workflows/test.yml', '.gstack/pregate.json', 'scripts/ci-macos-scope.sh', 'scripts/ci-native-scope.sh']);
     expect(exec({ EVENT: 'workflow_dispatch' }).skips).toHaveLength(2);
     for (const file of gateInputs) {
       // Master changed it after the branch point: the pull request's file list does not show it.
       git(upstream, 'checkout', '-q', '--detach', base);
       appendFileSync(join(upstream, file), '\n');
-      git(upstream, 'commit', '-q', '-am', `master changes ${file}`);
-      git(upstream, 'push', '-q', 'origin', '+HEAD:refs/heads/master');
-      expect(exec({ EVENT: 'workflow_dispatch' }), `master changed ${file}`).toEqual({ output: 'macos=run', skips: [] });
-      git(upstream, 'push', '-q', 'origin', `+${base}:refs/heads/master`);
+      git(upstream, 'commit', '-q', '-am', `main changes ${file}`);
+      git(upstream, 'push', '-q', 'origin', '+HEAD:refs/heads/main');
+      expect(exec({ EVENT: 'workflow_dispatch' }), `main changed ${file}`).toEqual({ output: 'macos=run', skips: [] });
+      git(upstream, 'push', '-q', 'origin', `+${base}:refs/heads/main`);
       // The head changed it, a file the scope script may let through (a doc the job's comments name).
       git(work, 'checkout', '-q', '--detach', base);
       appendFileSync(join(work, file), '\n');
@@ -254,14 +254,14 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
     for (const file of ['package.json', '.gstack/ship-policy.json', 'scripts/select-e2e.ts', 'scripts/ci-reuse.ts', 'docs/ci-event-parity.md']) {
       git(upstream, 'checkout', '-q', '--detach', base);
       mkdirSync(dirname(join(upstream, file)), { recursive: true });
-      appendFileSync(join(upstream, file), 'changed on master\n');
+      appendFileSync(join(upstream, file), 'changed on main\n');
       git(upstream, 'add', file);
-      git(upstream, 'commit', '-q', '-m', `master changes ${file}`);
-      git(upstream, 'push', '-q', 'origin', '+HEAD:refs/heads/master');
+      git(upstream, 'commit', '-q', '-m', `main changes ${file}`);
+      git(upstream, 'push', '-q', 'origin', '+HEAD:refs/heads/main');
       const result = exec({ EVENT: 'workflow_dispatch' });
-      expect(result.output, `master changed ${file}`).toBe('macos=skip');
-      expect(result.skips, `master changed ${file}`).toHaveLength(2);
-      git(upstream, 'push', '-q', 'origin', `+${base}:refs/heads/master`);
+      expect(result.output, `main changed ${file}`).toBe('macos=skip');
+      expect(result.skips, `main changed ${file}`).toHaveLength(2);
+      git(upstream, 'push', '-q', 'origin', `+${base}:refs/heads/main`);
     }
     // Master that cannot be fetched is never read as a match.
     git(work, 'remote', 'set-url', 'origin', join(fixture, 'missing.git'));
@@ -269,7 +269,7 @@ describe('the planning job\'s macOS step (GST-4289) and the macos-scope job\'s (
     finally { git(work, 'remote', 'set-url', 'origin', join(fixture, 'origin.git')); }
   }, 60_000);
 
-  test('a reusing master push skips only when the reused run\'s three macOS cells all passed', () => {
+  test('a reusing main push skips only when the reused run\'s three macOS cells all passed', () => {
     expect(run({ EVENT: 'push', REUSE: 'true', SOURCE: '42' }, { jobs: passedJobs() })).toBe('macos=skip');
     expect(run({ EVENT: 'push', REUSE: 'true', SOURCE: '42' }, { jobs: passedJobs('failure') })).toBe('macos=run');
     expect(run({ EVENT: 'push', REUSE: 'true', SOURCE: '42' }, { jobs: `printf '%s\\t%s\\n' 'test (1, 2)' success` })).toBe('macos=run');

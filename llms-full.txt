@@ -1783,10 +1783,11 @@ How the agent platform reaches the brain (MCP) and the skills:
   entry, `/mcp add`, copying skills to `~/.copilot/skills/`) and the
   installer scripts (`scripts/install-copilot.ps1|sh`) are documented in
   `docs/mcp/COPILOT_CLI.md`. Pick ONE skills path (plugin or manual copy).
-- **Claude Code** — `claude mcp add gbrain -- gbrain serve`
-  (`docs/mcp/CLAUDE_CODE.md`).
-- **Codex** — `codex mcp add gbrain -- gbrain serve`, or remote via
-  `gbrain connect ... --agent codex --install` (`docs/mcp/CODEX.md`).
+- **Claude Code** — `gbrain setup claude-code` configures the launcher and
+  advertises the memory verbs (`docs/mcp/CLAUDE_CODE.md`).
+- **Codex** — `gbrain setup codex` configures the launcher and advertises the
+  memory verbs, or use `gbrain connect ... --agent codex --install` for remote
+  access (`docs/mcp/CODEX.md`).
 - **Other MCP clients** — add `{"command": "gbrain", "args": ["serve"]}` to
   the client's MCP config; per-client guides live under `docs/mcp/`.
 

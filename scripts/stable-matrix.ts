@@ -16,6 +16,7 @@
  * No dependencies beyond node: stable-daily.yml and promote-stable.yml install none.
  */
 import { failingFrom, ISSUE_LABEL, ISSUE_MARKER, parseRedFrom } from './upgrade-matrix/marker.ts';
+import { DEFAULT_BRANCH } from '../src/core/repo-coordinates.ts';
 
 export const MATRIX_WORKFLOW = '.github/workflows/upgrade-matrix.yml';
 export const MATRIX_RECEIPT_ARTIFACT = 'upgrade-matrix-receipt';
@@ -56,7 +57,7 @@ export type MatrixJudgement = { ok: true; why: string; excused: string[] } | { o
 const normalise = (p: string) => p.trim().replace(/@.*$/, '').replace(/^\.\//, '');
 
 /** Runs whose receipt can be gate evidence: master's harness, by schedule or dispatch (pull-request runs test their own harness). */
-export const isGateRun = (run: MatrixRunRow) => (run.event === 'schedule' || run.event === 'workflow_dispatch') && run.head_branch === 'master';
+export const isGateRun = (run: MatrixRunRow) => (run.event === 'schedule' || run.event === 'workflow_dispatch') && run.head_branch === DEFAULT_BRANCH;
 
 /** A receipt from a harness that resolves the stable-window role (scripts/upgrade-matrix/versions.ts): it tested or skipped it. Older receipts never tested the stable releases users may still be on. */
 const coversStableWindow = (r: MatrixReceipt) =>
@@ -73,7 +74,7 @@ export const receiptNames = (r: MatrixReceipt | null, version: string) =>
 export function judgeMatrixRun(run: MatrixRunRow, receipt: MatrixReceipt | null, release: { version: string; commit: string; tree: string }, excuse?: BreakIssue | null): MatrixJudgement {
   const url = run.html_url;
   if (run.path && normalise(run.path) !== MATRIX_WORKFLOW) return { ok: false, why: `run ${url} ran ${normalise(run.path)}, not the upgrade matrix ${MATRIX_WORKFLOW}` };
-  if (!isGateRun(run)) return { ok: false, why: `upgrade matrix run ${url} is a ${run.event ?? 'unknown'} run on ${run.head_branch ?? 'an unknown branch'}; only a schedule or dispatch run of master's harness is gate evidence` };
+  if (!isGateRun(run)) return { ok: false, why: `upgrade matrix run ${url} is a ${run.event ?? 'unknown'} run on ${run.head_branch ?? 'an unknown branch'}; only a schedule or dispatch run of ${DEFAULT_BRANCH}'s harness is gate evidence` };
   if (run.status !== 'completed') return { ok: false, why: `upgrade matrix run ${url} is ${run.status ?? 'in an unknown state'}, not completed` };
   if (!receipt) return { ok: false, why: `upgrade matrix run ${url} has no ${MATRIX_RECEIPT_ARTIFACT} artifact to read` };
   if (receipt.schema !== MATRIX_RECEIPT_SCHEMA) return { ok: false, why: `upgrade matrix run ${url}'s receipt is not a ${MATRIX_RECEIPT_SCHEMA} receipt` };

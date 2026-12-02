@@ -23,8 +23,8 @@ import { failingFrom, ISSUE_LABEL, ISSUE_MARKER, renderRedFrom } from './upgrade
 import { cellId, runCell, type BrainShape, type Engine, type Fault, type Keys } from './upgrade-matrix/cell.ts';
 import { CHECKS, loadKnownExceptions, summarize, type CellSummary } from './upgrade-matrix/verdict.ts';
 import { AGENT_FILED_LABEL } from './lib/gh-issue.ts';
+import { GITHUB_REPO as REPO } from '../src/core/repo-coordinates.ts';
 
-const REPO = 'garrytan/gbrain';
 const ROOT = resolve(import.meta.dir, '..');
 const BT = '\x60';
 export { ISSUE_LABEL, ISSUE_MARKER };

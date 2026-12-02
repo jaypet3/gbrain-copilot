@@ -14,8 +14,9 @@
 # a key. Without that secret the job skips: a ::notice:: and a job-summary line say why, and it succeeds.
 #
 # The image is built from the commit on github.com/garrytan/gbrain, which the Dockerfile fetches by sha, so the check covers
-# branches of this repository; a pull request from a fork has no such commit, and the first step refuses it before the
-# secret check (a fork run gets no secrets either way).
+# branches of this repository. A fork run gets no private harness token and
+# records that the check could not run. If a token is present, only a
+# same-repository head can be built.
 #
 # Bumping the pin: HARNESS_EVALS_PIN is a commit on harness-evals main. Pick the new main head
 # (git ls-remote https://github.com/garrytan/harness-evals refs/heads/main), set it below, and run the same steps once by hand
@@ -40,12 +41,12 @@ env:
   HARNESS_EVALS_PIN: 7e8d872edb6d121cc7376b1ce415bd04ad1f3bfe
 
 jobs:
-  # Event parity: docs/ci-event-parity.md#classification (harness-check.yml): a fork head is refused, a missing token skips.
+  # Event parity: docs/ci-event-parity.md#classification (harness-check.yml): missing token skips; with a token, a fork head is refused.
   keyless:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Refuse a fork head; skip without HARNESS_EVALS_READ_TOKEN
+      - name: Check harness token and source repository
         id: gate
         env:
           TOKEN: ${{ secrets.HARNESS_EVALS_READ_TOKEN }}
@@ -53,16 +54,20 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "$HEAD_REPO" != "$REPO" ]; then
-            echo "::error::harness-check builds the commit from github.com/$REPO; a pull request from a fork ($HEAD_REPO) has no fetchable commit there"
-            exit 1
-          fi
           if [ -z "$TOKEN" ]; then
-            reason="HARNESS_EVALS_READ_TOKEN is not set for this repository, so the private harness-evals repository cannot be cloned"
+            if [ "$HEAD_REPO" != "$REPO" ]; then
+              reason="GitHub withholds HARNESS_EVALS_READ_TOKEN from fork pull requests; the private harness cannot run here."
+            else
+              reason="HARNESS_EVALS_READ_TOKEN is not set; the private harness cannot run here."
+            fi
             echo "::notice::harness-check skipped: $reason"
-            { echo "## harness-check: skipped"; echo; echo "$reason. Add the secret (Settings > Secrets and variables > Actions) to run the keyless check."; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "## harness-check: not run"; echo; echo "$reason"; } >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::error::harness-check with a private harness token requires a head in github.com/$REPO"
+            exit 1
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
       - id: checkout

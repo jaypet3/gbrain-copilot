@@ -30,6 +30,32 @@ function aggregate(workflow: Workflow, name: string, event: string, results: Rec
 }
 
 describe('CI execution evidence', () => {
+  test('the private harness reports missing fork credentials without running or exposing them', () => {
+    const gate = loadWorkflow('harness-check.yml').jobs.keyless.steps.find(step => step.env?.HEAD_REPO)!;
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-harness-gate-'));
+    try {
+      const output = join(dir, 'output');
+      const summary = join(dir, 'summary');
+      const run = (headRepo: string, token: string) => {
+        writeFileSync(output, '');
+        return spawnSync('bash', ['-c', gate.run!], {
+          encoding: 'utf8',
+          env: { ...process.env, REPO: 'example/base', HEAD_REPO: headRepo, TOKEN: token,
+            GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary },
+        });
+      };
+      expect(run('example/fork', '').status).toBe(0);
+      expect(readFileSync(output, 'utf8')).toBe('run=false\n');
+      expect(readFileSync(summary, 'utf8')).toContain('not run');
+      expect(run('example/fork', 'fixture-token').status).toBe(1);
+      expect(readFileSync(output, 'utf8')).toBe('');
+      expect(run('example/base', 'fixture-token').status).toBe(0);
+      expect(readFileSync(output, 'utf8')).toBe('run=true\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // Fork (gbrain-copilot): pins upstream's CI topology (Ubicloud runners / nightly schedules); the fork runs on GitHub-hosted runners with schedules off.
   test.skip('default gitleaks and verify run independently for every change, with no pass-marker cache', () => {
     for (const [name, workflow] of [['test.yml', unit], ['e2e.yml', e2e]] as const) {

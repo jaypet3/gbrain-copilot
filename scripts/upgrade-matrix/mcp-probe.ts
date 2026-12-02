@@ -65,9 +65,9 @@ export class StdioMcp {
     return text;
   }
 
-  async close(): Promise<void> {
+  async close(graceMs = 10_000): Promise<void> {
     try { this.proc.stdin.end(); } catch { /* already closed */ }
-    const exited = await Promise.race([this.proc.exited.then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), 10_000))]);
+    const exited = await Promise.race([this.proc.exited.then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), graceMs))]);
     if (!exited) { this.proc.kill('SIGTERM'); await Promise.race([this.proc.exited, new Promise(r => setTimeout(r, 5_000))]); }
     if (this.alive) this.proc.kill('SIGKILL');
   }
