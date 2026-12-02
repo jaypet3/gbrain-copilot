@@ -97,6 +97,8 @@ describe('SEARCH_MODES + MODE_BUNDLES canonical shape', () => {
       collapse: true,
       rank_priors: true,
       keyword_phrase: false,
+      qualified_aliases: false,
+      title_qualified: false,
       // ranker wave (Phase E2) — keyword-arm confidence floor OFF in every bundle until the Cat 13 receipt.
       keyword_arm_confidence_floor: null,
       // ranker wave (Phase E3) — metadata boost gate `lexical` in every bundle since the Cat 13 held-out receipt (`always` = pre-wave pipeline).
@@ -149,6 +151,8 @@ describe('SEARCH_MODES + MODE_BUNDLES canonical shape', () => {
       collapse: true,
       rank_priors: true,
       keyword_phrase: false,
+      qualified_aliases: false,
+      title_qualified: false,
       // ranker wave (Phase E2) — keyword-arm confidence floor OFF in every bundle until the Cat 13 receipt.
       keyword_arm_confidence_floor: null,
       // ranker wave (Phase E3) — metadata boost gate `lexical` in every bundle since the Cat 13 held-out receipt (`always` = pre-wave pipeline).
@@ -200,6 +204,8 @@ describe('SEARCH_MODES + MODE_BUNDLES canonical shape', () => {
       collapse: true,
       rank_priors: true,
       keyword_phrase: false,
+      qualified_aliases: false,
+      title_qualified: false,
       // ranker wave (Phase E2) — keyword-arm confidence floor OFF in every bundle until the Cat 13 receipt.
       keyword_arm_confidence_floor: null,
       // ranker wave (Phase E3) — metadata boost gate `lexical` in every bundle since the Cat 13 held-out receipt (`always` = pre-wave pipeline).
@@ -524,7 +530,7 @@ describe('knobsHash determinism + cross-mode separation (CDX-4)', () => {
     // Cat 13) — same unshipped epoch; a partial literal hashes as always.
     // 29→30 (#5889): exact-title-first title-arm order + weight-A remote
     // title predicate reorder rows for identical knobs; version-only.
-    expect(KNOBS_HASH_VERSION).toBe(31);
+    expect(KNOBS_HASH_VERSION).toBe(32);
   });
 
   test('#3515: detail set vs unset produces DIFFERENT hashes (cache contamination prevention)', () => {
@@ -562,7 +568,7 @@ describe('knobsHash determinism + cross-mode separation (CDX-4)', () => {
     // Phase E2 / Cat 13) — same unshipped epoch; null hashes as off.
     // v=29 ALSO carries mbg= (metadata boost gate, ranker wave Phase E3 /
     // Cat 13) — same unshipped epoch; a partial literal hashes as always.
-    expect(KNOBS_HASH_VERSION).toBe(31);
+    expect(KNOBS_HASH_VERSION).toBe(32);
   });
 
   test('#4352 follow-up: excludePrivate true vs false produces DIFFERENT hashes (cache contamination prevention)', () => {
@@ -778,7 +784,7 @@ describe('v0.40.4 — graph_signals knob', () => {
 });
 
 describe('v0.42.3.0 — autocut knobs', () => {
-  test('KNOBS_HASH_VERSION is 31 (…; 25→26 salience/recency + intent_patterns fold #4415; 26→27 adaptive-return gate + intent fold E5b/F11; 27→28 compiledTruthBoost synthetic-row suppression #4256; 28→29 evb= expansion variant budget fold; 30→31 rrg=/rrgg=/ecf= rerank gate fold W3)', () => {
+  test('KNOBS_HASH_VERSION is 32 (…; 25→26 salience/recency + intent_patterns fold #4415; 26→27 adaptive-return gate + intent fold E5b/F11; 27→28 compiledTruthBoost synthetic-row suppression #4256; 28→29 evb= expansion variant budget fold; 30→31 rrg=/rrgg=/ecf= rerank gate fold W3)', () => { // pregate-literal: KNOBS_HASH_VERSION=31 the title lists the version history (30→31)
     // 28→29: evb= expansion variant budget fold (ranker wave) — budget-weighted
     // variant fusion reorders rows for identical knobs; null hashes as legacy.
     // v=29 ALSO carries rrp= (relational rerank pin, ranker wave R1) — same
@@ -787,7 +793,7 @@ describe('v0.42.3.0 — autocut knobs', () => {
     // Phase E2 / Cat 13) — same unshipped epoch; null hashes as off.
     // v=29 ALSO carries mbg= (metadata boost gate, ranker wave Phase E3 /
     // Cat 13) — same unshipped epoch; a partial literal hashes as always.
-    expect(KNOBS_HASH_VERSION).toBe(31);
+    expect(KNOBS_HASH_VERSION).toBe(32);
   });
 
   test('bundle defaults: autocut off in every bundle (ranker wave rule R2), jump 0.20 kept for operators who re-enable it', () => {
@@ -967,7 +973,7 @@ describe('v0.46.15 — retrieval-wave knobs (evidence_cosine_floor + autocut_min
     expect(base).not.toBe(tuned);
   });
 
-  test('evidence_cosine_floor folds into knobsHash (ecf=, v=31): it decides the rerank gate grade', () => {
+  test('evidence_cosine_floor folds into knobsHash (ecf=, v=31): it decides the rerank gate grade', () => { // pregate-literal: KNOBS_HASH_VERSION=31 ecf= joined the hash at version 31
     // Label-only until W3: the floor now decides whether a high_vector_match
     // rank-1 is gate-strong, so a row written under one floor must not serve
     // a lookup under another. An explicit bundle-default floor hashes as the default.
@@ -1123,7 +1129,7 @@ describe('ranker wave (R1) — relational_rerank_pin knob (relational rows bypas
     expect(one).not.toBe(dflt);
     expect(one).not.toBe(off);
     // The pin rides KNOBS_HASH_VERSION 29 together with evb= — no separate bump.
-    expect(KNOBS_HASH_VERSION).toBe(31);
+    expect(KNOBS_HASH_VERSION).toBe(32);
   });
 });
 
@@ -1153,5 +1159,33 @@ describe('multi-hop planner knobs (relational_planner, relational_orient_onehop)
     expect(explicitOn).toBe(dflt);
     expect(offSlots).toBe(off);
     expect(new Set([dflt, off, onSlots, orient]).size).toBe(4);
+  });
+});
+
+describe('qualified_aliases / title_qualified mode knobs', () => {
+  test('off in every bundle', () => {
+    for (const m of ['conservative', 'balanced', 'tokenmax'] as const) {
+      expect(MODE_BUNDLES[m].qualified_aliases).toBe(false);
+      expect(MODE_BUNDLES[m].title_qualified).toBe(false);
+    }
+  });
+
+  test('config parses into the overrides; a bad value is ignored', () => {
+    expect(loadOverridesFromConfig({ 'search.qualified_aliases': 'true' }).qualified_aliases).toBe(true);
+    expect(loadOverridesFromConfig({ 'search.title_qualified': 'on' }).title_qualified).toBe(true);
+    expect(loadOverridesFromConfig({ 'search.qualified_aliases': 'false' }).qualified_aliases).toBe(false);
+    expect(loadOverridesFromConfig({ 'search.qualified_aliases': 'maybe' }).qualified_aliases).toBeUndefined();
+    expect(loadOverridesFromConfig({ 'search.title_qualified': 'yes please' }).title_qualified).toBeUndefined();
+    expect(resolveSearchMode({ mode: 'balanced', overrides: { qualified_aliases: true } }).qualified_aliases).toBe(true);
+  });
+
+  test('knobsHash: off keeps every existing key; each knob on segregates the cache on its own', () => {
+    const dflt = knobsHash(resolveSearchMode({ mode: 'balanced' }));
+    const explicitOff = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { qualified_aliases: false, title_qualified: false } }));
+    const qa = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { qualified_aliases: true } }));
+    const tq = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { title_qualified: true } }));
+    const both = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { qualified_aliases: true, title_qualified: true } }));
+    expect(explicitOff).toBe(dflt);
+    expect(new Set([dflt, qa, tq, both]).size).toBe(4);
   });
 });

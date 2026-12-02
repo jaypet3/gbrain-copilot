@@ -262,6 +262,36 @@ for (const kind of testBackends()) {
       expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
     });
 
+    check('#7772 a stop signal that fires in the invocation preflight retries as embedding_aborted, not budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      let failure: unknown;
+      await run(async () => {
+        controller.abort(new Error('consumer stopped'));
+        try { return await invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null); }
+        catch (error) { failure = error; throw error; }
+      }, controller.signal);
+      expect(calls).toBe(0);
+      expect(isAIInvocationPolicyError(failure)).toBe(true);
+      expect(await state(f.effectId)).toMatchObject({ state: 'queued', attempts: 1, error_code: 'embedding_aborted' });
+      await due(f.effectId);
+      await run(async () => { calls++; return vectors(); });
+      expect(calls).toBe(1);
+      expect(await state(f.effectId)).toMatchObject({ state: 'committed', attempts: 2 });
+    });
+
+    check('#7772 a real admission refusal while the stop signal is live still fails as budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      await withAIInvocationGuard(async () => { throw new Error('budget refused'); }, () => run(async () =>
+        invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null), controller.signal));
+      expect(controller.signal.aborted).toBe(false);
+      expect(calls).toBe(0);
+      expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
+    });
+
     check('rate-limit failures retain the existing provider-hint backoff', async () => {
       const f = await fixture();
       await run(async () => { throw Object.assign(new Error('Please try again in 120s'), { status: 429 }); });
@@ -317,9 +347,9 @@ for (const kind of testBackends()) {
       const successor = randomUUID();
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -414,9 +444,9 @@ for (const kind of testBackends()) {
             if (boundary === 'policy' && inject && name === 'embedding_disabled') storageFailure();
             return target.getConfig(name);
           };
-          if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-            if (boundary === 'renewal' && inject && args[0].includes('UPDATE persistence_effects SET claim_expires_at')) storageFailure();
-            return target.executeRawDirect(...args);
+          if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+            if (boundary === 'renewal' && inject) storageFailure();
+            return target.renewEffectClaim(...args);
           };
           const value = Reflect.get(target, key, target);
           return typeof value === 'function' ? value.bind(target) : value;
@@ -528,9 +558,9 @@ for (const kind of testBackends()) {
     if (kind === 'postgres') check('success, provider failure, cancellation and invalid vectors all stop the heartbeat', async () => {
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;

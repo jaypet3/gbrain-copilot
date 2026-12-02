@@ -19,9 +19,11 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { GBrainConfig } from '../core/config.ts';
 import type { ReadinessEntry } from '../core/readiness.ts';
+import { DEFAULT_BRANCH, GITHUB_URL } from '../core/repo-coordinates.ts';
 import { buildAmbientWritebackSection } from '../core/facts/writeback-instructions.ts';
 import type { AmbientWritebackOpts } from '../core/facts/writeback-instructions.ts';
 import { readEntityReferencesConfig } from '../core/entity-references-config.ts';
+import { wakeshiftPublished } from '../core/wakeshift/config.ts';
 
 /**
  * GST-359 C1: initialize's serverInfo.description on every transport, at most 120 characters: the brain-first rule
@@ -64,6 +66,8 @@ export type GoverningRule = typeof GOVERNING_RULES[number];
 export interface InstructionContent {
   references?: InstructionReferences;
   governingRule?: GoverningRule;
+  /** Reporting back through Wakeshift is published (`mcp.publish_wakeshift`); absent or false adds nothing. */
+  reportBack?: boolean;
 }
 
 /** Brain config behind InstructionContent. Fail-closed: a read error yields the defaults. */
@@ -74,6 +78,7 @@ export async function readInstructionContent(engine: { getConfig(key: string): P
   return {
     references: { namesRow: refs.namesRow, records: refs.recordTypes.length > 0 },
     governingRule: rule?.trim() === 'newest' ? 'newest' : 'in_effect',
+    ...(wakeshiftPublished() ? { reportBack: true } : {}),
   };
 }
 
@@ -95,7 +100,7 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   if (c('remember')) loop.push('`remember` what the user explicitly asks you to keep, with provenance, and preserve corrections');
   // #6170: capped harnesses read the first 2,048 characters; the writeback line and the error protocol live there.
   const capture = writeback
-    ? `Ambient writeback is ON (${writeback.mode}): unprompted, \`remember\` the user's preferences, corrections, decisions and commitments${writeback.visibility === 'private' ? ' with visibility "private"' : ''} (rules below).`
+    ? `Ambient writeback is ON (${writeback.mode}): unprompted, \`remember\` the user's preferences, corrections, decisions and commitments${writeback.visibility === 'private' && !writeback.member ? ' with visibility "private"' : ''} (rules below).`
     : 'Automatic capture is opt-in.';
   const recallNote = c('recall') && any('search', 'query') ? ` Facts saved with remember are read back with recall${c('entity') ? ' (or entity)' : ''}, not search.` : '';
   out.push(`${loop.length ? `Memory loop: ${loop.join('; ')}. ` : 'Use relevant memory across conversations. '}${capture}${recallNote}`);
@@ -132,6 +137,14 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
       out.push(`Answering from the brain: a search returns top excerpts, not every relevant page, so keep going until the evidence is complete. The record whose terms are in effect on the date asked about governs: a page's ${dates} is when it was written, not when its terms take effect, and a change not yet effective does not apply yet; drafts, proposals and agent-written notes do not override records. ${batch} ${names}`);
     }
   }
+  // GST-4628: after the governing rule so its recorded offsets stay inside the 2,048-char harness read limit.
+  if (c('find_conflicts') && c('entity_timeline')) {
+    out.push('Use `find_conflicts` where notes disagree about an entity, and `entity_timeline` for its dated history.');
+  } else if (c('find_conflicts')) {
+    out.push('Use `find_conflicts` where notes disagree about an entity.');
+  } else if (c('entity_timeline')) {
+    out.push('Use `entity_timeline` for an entity\'s dated history.');
+  }
   if (c('list_skills') && c('get_skill')) {
     out.push(`When the task calls for a procedure or workflow, discover available skills with list_skills using schema_version:2 when supported. Match descriptions and frontmatter triggers to the task, then read the matching skill in full with get_skill using its qualified_id, revision and schema_version:2.${c('get_skill_asset') ? ' Load approved dependencies from that exact revision with get_skill_asset.' : ''} If an older server explicitly rejects version 2, use its documented legacy discovery; an unavailable catalog is not empty.`);
   }
@@ -140,13 +153,15 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   // GBRA-219: after the governing rule, so it never pushes that rule past the 2,048 characters capped harnesses read; the tool's description carries the trigger phrases too.
   if (c('memory_conversation_mode')) out.push('If the user asks to save everything from here, or to stop saving, call `memory_conversation_mode` and follow its rule.');
   out.push(`When you need this connection's effective permissions or setup readiness, read gbrain://capabilities${c('whoami') ? ' (or `whoami`)' : ''}. A full tool surface does not imply administrative or delegation authority. Missing capabilities require an explicit host grant.`);
-  out.push('MCP admin scope does not authorize the owner dashboard or client management. For an admin login link, client registration, setup instructions, permission edits, token invalidation, revocation, or deletion, use the mcp-access skill when available, or https://github.com/garrytan/gbrain/blob/master/docs/mcp/ADMIN.md directly. Ask the server-hosting harness or a separately authorized administrator to use gbrain mcp admin with the configured server URL and its protected owner credential. Native OAuth clients initiate their own PKCE connection; preserve oauth_request when requesting a login link, and never fetch a generated single-use login link before delivering it to the owner.');
+  out.push(`MCP admin scope does not authorize the owner dashboard or client management. For an admin login link, client registration, setup instructions, permission edits, token invalidation, revocation, or deletion, use the mcp-access skill when available, or ${GITHUB_URL}/blob/${DEFAULT_BRANCH}/docs/mcp/ADMIN.md directly. Ask the server-hosting harness or a separately authorized administrator to use gbrain mcp admin with the configured server URL and its protected owner credential. Native OAuth clients initiate their own PKCE connection; preserve oauth_request when requesting a login link, and never fetch a generated single-use login link before delivering it to the owner.`);
   if (c('join_brain') && c('sync_brain_skills')) {
     out.push('If this installation has an owner-approved shared-skills follow policy and join_brain permission, enroll once, retain the returned installation identity and epoch, and use sync_brain_skills before choosing a shared skill. Follow authorized updates in the parent as well as child harnesses; do not reuse an old local copy silently. A fetched or installed file is not proof of native activation. Report required native enablement or restart steps and never claim an advisory router enforces freshness.');
   }
   if (c('put_skill') && c('delete_skill')) {
     out.push('Shared-skill editing requires separate skill_editor authority. Read the current revision, then use put_skill or delete_skill with a fresh request_id and expected_revision; retry an accepted request only with the same ID and intent. Never use put_page or file uploads to bypass shared-skill publication. Publishing scripts or broader requirements needs separate owner approval; downloading a skill does not authorize executing scripts, installing packages, spending money, or acquiring new permissions.');
   }
+  // Wakeshift (D9): last, so it renumbers nothing and stays past the 2,048 characters capped harnesses read.
+  if (content?.reportBack && c('watch_job')) out.push('After you submit a long job (submit_job, submit_agent), offer to call `watch_job` with its id: gbrain then wakes this conversation when it finishes, so you need not poll.');
   return out;
 }
 

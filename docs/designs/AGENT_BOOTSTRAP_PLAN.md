@@ -88,7 +88,7 @@ ChatGPT-app user). CLIs come along via shared machinery.
    WITH the hosted mount (never point at a destination that can't accept the repo).
 
 **New v1 requirements from the design review (fold into implementation):**
-- Binary install is tag-pinned: `bun install -g github:garrytan/gbrain#<release-tag>`,
+- Binary install is tag-pinned: `bun install -g github:jaypetez/gbrain-copilot#<release-tag>`,
   same stamp as the runbook, so `bootstrap status` skew check is meaningful.
 - Non-terminal-buyer error channel: every blocking condition (scan block, lock
   collision, partial install, verify fail) surfaces through the agent's reply channel
@@ -459,7 +459,7 @@ ChatGPT-app user). CLIs come along via shared machinery.
 - [C1 = D6-A, decided by Garry] **Distribution ref: single `latest-stable` ref.** The
   release job force-updates `latest-stable` to the just-verified release commit as its
   FINAL step (after binary assets publish + provenance attestation). README paste
-  block, runbook URL, and `bun install -g github:garrytan/gbrain#stable` all
+  block, runbook URL, and `bun install -g github:jaypetez/gbrain-copilot#main` all
   reference it permanently — no per-release tag pins, no 404 window, no per-ship
   README edits. The fetched runbook embeds the concrete VERSION it was cut from;
   `bootstrap status` compares that stamp to the installed binary (skew check intact).

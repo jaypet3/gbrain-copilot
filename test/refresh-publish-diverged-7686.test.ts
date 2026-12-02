@@ -2,11 +2,13 @@
  * #7686: an opt-in refresh publishes a diverged managed checkout before it
  * fast-forwards.
  *
- * Protects: with `sources.refresh_publish_diverged` on (standing consent, default
- * off) a refresh of a checkout that has local commits while its upstream moved
+ * Protects: with `sources.refresh_publish_diverged` on (explicitly, or unset on a
+ * worktree whose Git durability is on) a refresh of a checkout that has local commits while its upstream moved
  * on pushes HEAD merged with the upstream in memory (the keep-checkout publish,
  * which never moves the checkout), then fast-forwards, keeping the local commits;
- * with the setting off it refuses `refresh_diverged` as before; a conflicting path
+ * with the setting false, or unset while Git durability is not on, it refuses
+ * `refresh_diverged`; local commits holding a value that looks like a secret refuse
+ * `publish_secret_found` in the publish child, before anything is pushed; a conflicting path
  * refuses `integrate_conflict` naming the path and changes nothing; an uncommitted
  * edit on an incoming path refuses `refresh_dirty` before anything is pushed; a dry
  * run never publishes; with gbrain.quarantine on, the refresh names the parked
@@ -22,6 +24,7 @@
  * a real bare remote, a pushing clone and the managed checkout.
  */
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,8 +36,11 @@ import { _resetCliExitVerdictForTests } from '../src/core/cli-force-exit.ts';
 import { REFRESH_PUBLISH_DIVERGED_KEY, refreshWorktree } from '../src/core/persistence/worktree-refresh.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { testBackends } from './helpers/test-backends.ts';
-import { withEnv } from './helpers/with-env.ts';
+import { withEnv, envForFile } from './helpers/with-env.ts';
 import { commitFile, git, page, withRefreshFixture, type RefreshFixture } from './helpers/worktree-refresh-fixture.ts';
+
+/** GST-2988: these tests pin the publish refusal, which secrets.on_push refuse keeps. */
+envForFile({ GBRAIN_SECRETS_ON_PUSH: 'refuse' });
 
 const backends = testBackends();
 const engines: BrainEngine[] = [];
@@ -84,7 +90,7 @@ function diverge(f: RefreshFixture, local = { path: 'beta/local.md', content: pa
   return f.head();
 }
 
-test('the setting is a registered knob, default off', () => {
+test('the setting is a registered knob (unset means on when Git durability is on)', () => {
   expect(REFRESH_PUBLISH_DIVERGED_KEY).toBe('sources.refresh_publish_diverged');
   expect(KNOWN_CONFIG_KEYS).toContain(REFRESH_PUBLISH_DIVERGED_KEY);
   expect(KNOWN_CONFIG_KEYS).toEqual(expect.arrayContaining(['sources.refresh_fetch_timeout_ms', 'sources.refresh_drain_wait_ms']));
@@ -117,17 +123,74 @@ test('setting on: the text result names the publish', () => each(async f => {
   expect(out.join('\n')).toContain('Refresh completed');
 }), 120_000);
 
-test('setting off (unset or false): the refresh refuses refresh_diverged, pushes nothing and names the setting', () => each(async f => {
+test.skipIf(!Bun.which('flock'))('GST-3497: a publish that finds the push lock held refuses refresh_diverged, retryable, naming the lock, and changes nothing', () => each(async f => {
+  const local = diverge(f);
+  const remote = remoteHead(f);
+  await f.engine.setConfig(REFRESH_PUBLISH_DIVERGED_KEY, 'true');
+  const lock = join(git(f.root, 'rev-parse', '--absolute-git-dir'), 'brain-publish.lock');
+  const holder = spawn('flock', ['-o', lock, 'sleep', '60'], { stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 100 && Bun.spawnSync(['flock', '-n', lock, 'true']).exitCode === 0; i++) await new Promise(r => setTimeout(r, 50));
+    const error = await refusedWith(refreshWorktree(f.engine, f.alpha), 'refresh_diverged') as { message?: string; suggestion?: string; retryable?: boolean; reason?: string };
+    expect(error.retryable).toBe(true);
+    expect(error.reason).toBe('publish_lock_busy');
+    expect(error.message).toContain('holds this checkout\'s push lock (a process that did not record itself');
+    expect(error.suggestion).toContain(`Retry gbrain sources refresh ${f.alpha}`);
+    const out: string[] = [];
+    const log = console.log;
+    _resetCliExitVerdictForTests();
+    console.log = (line: string) => { out.push(line); };
+    try { await runSourcesRefresh(f.engine, [f.alpha, '--json']); } finally { console.log = log; _resetCliExitVerdictForTests(); process.exitCode = 0; }
+    expect(JSON.parse(out.join(''))).toMatchObject({ status: 'refused', code: 'refresh_diverged', reason: 'publish_lock_busy', retryable: true,
+      fix: { argv: ['gbrain', 'sources', 'refresh', f.alpha] } });
+    expect(remoteHead(f)).toBe(remote);
+    expect(f.head()).toBe(local);
+    expect(await f.refreshRows()).toEqual([]);
+  } finally { holder.kill('SIGKILL'); }
+}), 120_000);
+
+test('setting off (false, or unset while Git durability is not on): the refresh refuses refresh_diverged, pushes nothing and names the way to turn it on', () => each(async f => {
   const local = diverge(f);
   const remote = remoteHead(f);
   for (const value of [null, 'false']) {
     if (value !== null) await f.engine.setConfig(REFRESH_PUBLISH_DIVERGED_KEY, value);
     const error = await refusedWith(refreshWorktree(f.engine, f.alpha), 'refresh_diverged');
     expect(error.suggestion).toContain('gbrain config set sources.refresh_publish_diverged true');
+    if (value === null) {
+      expect(error.message).toContain('Git durability is not on for this worktree');
+      expect(error.suggestion).toContain(`gbrain sources writer git-durability ${f.alpha} --enable`);
+    }
     expect(remoteHead(f)).toBe(remote);
     expect(f.head()).toBe(local);
     expect(await f.refreshRows()).toEqual([]);
   }
+}), 120_000);
+
+test('setting unset with Git durability on: a diverged refresh publishes the local commits, then fast-forwards', () => each(async f => {
+  const local = diverge(f);
+  await f.engine.executeRaw(`UPDATE persistence_host_bindings SET git_durability='enabled' WHERE local_path=$1`, [f.root]);
+  try {
+    const done = await refreshWorktree(f.engine, f.alpha);
+    expect(done).toMatchObject({ status: 'completed', old_head: local, published: { local_commits: 1, integrated: 1 } });
+    expect(remoteHead(f)).toBe(done.published!.sha);
+    git(f.root, 'merge-base', '--is-ancestor', local, 'HEAD');
+  } finally {
+    await f.engine.executeRaw(`UPDATE persistence_host_bindings SET git_durability=NULL WHERE local_path=$1`, [f.root]);
+  }
+}), 120_000);
+
+test('setting on: local commits holding a value that looks like a secret refuse publish_secret_found naming the file and rule, never the value, and nothing is pushed', () => each(async f => {
+  const token = 'ghp_' + 'Zt4q'.repeat(9);
+  const local = diverge(f, { path: 'beta/local.md', content: page('Local', `Deploy token ${token}`) });
+  git(f.root, 'rm', '-q', 'beta/local.md'); git(f.root, 'commit', '-qm', 'remove it again');
+  const remote = remoteHead(f);
+  await f.engine.setConfig(REFRESH_PUBLISH_DIVERGED_KEY, 'true');
+  const error = await refusedWith(refreshWorktree(f.engine, f.alpha), 'publish_secret_found');
+  expect(error.message).toContain('look like secrets or could not be scanned: beta/local.md:');
+  expect(error.message).toContain(local.slice(0, 7));
+  expect(`${error.message}${error.suggestion}`).not.toContain(token);
+  expect(remoteHead(f)).toBe(remote);
+  expect(await f.refreshRows()).toEqual([]);
 }), 120_000);
 
 test('setting on: a conflicting path refuses integrate_conflict naming it, and nothing is pushed, fenced or moved', () => each(async f => {
@@ -185,6 +248,22 @@ test('setting on: a refusal after the publish says the local commits were alread
   expect(error.message).toContain(`already published the checkout's 1 local commit(s) merged with the upstream as ${remoteHead(f)}`);
 }), 120_000);
 
+test('setting on: a local commit that lands after the refresh published the first one is published on a retry, never refused as needing the user', () => each(async f => {
+  const first = diverge(f);
+  await f.engine.setConfig(REFRESH_PUBLISH_DIVERGED_KEY, 'true');
+  const committing = join(bin, `gbrain-commit-after-${f.engine.kind}`);
+  const marker = join(bin, `committed-after-${f.engine.kind}`);
+  writeFileSync(committing, `#!/bin/sh\n'${childCli}' "$@"; rc=$?\nif [ ! -e '${marker}' ]; then : > '${marker}'; printf '%s' '${page('Second', 'A second local commit made while the refresh ran.')}' > '${join(f.root, 'beta/second.md')}' && git -C '${f.root}' add beta/second.md && git -C '${f.root}' commit -qm 'second local commit' || exit 98; fi\nexit $rc\n`);
+  chmodSync(committing, 0o755);
+  const done = await withEnv({ GBRAIN_JOB_CHILD_CLI: committing }, () => refreshWorktree(f.engine, f.alpha));
+  expect(done).toMatchObject({ status: 'completed', published: { local_commits: 1 } });
+  expect(done.published!.sha).toBe(remoteHead(f));
+  expect(f.head()).toBe(remoteHead(f));
+  git(f.root, 'merge-base', '--is-ancestor', first, 'HEAD');
+  expect(readFileSync(join(f.root, 'beta/second.md'), 'utf8')).toContain('A second local commit made while the refresh ran.');
+  expect(git(f.root, 'ls-tree', '-r', '--name-only', remoteHead(f))).toContain('beta/second.md');
+}), 120_000);
+
 test('setting on: the publish runs in a child gbrain, never in this process, so an unusable child refuses and nothing is pushed or fenced', () => each(async f => {
   const local = diverge(f);
   const remote = remoteHead(f);
@@ -195,6 +274,15 @@ test('setting on: the publish runs in a child gbrain, never in this process, so 
   expect(f.head()).toBe(local);
   expect(await f.refreshRows()).toEqual([]);
 }, '/bin/false'), 120_000);
+
+test('setting on: a refresh that cannot locate its own CLI refuses git_push_unavailable, and the publish by hand it names still scans', () => each(async f => {
+  diverge(f);
+  const remote = remoteHead(f);
+  await f.engine.setConfig(REFRESH_PUBLISH_DIVERGED_KEY, 'true');
+  const error = await refusedWith(refreshWorktree(f.engine, f.alpha), 'git_push_unavailable');
+  expect(error.suggestion).toContain(`gbrain git commit-push --push-only --keep-checkout --scan-secrets --path `);
+  expect(remoteHead(f)).toBe(remote);
+}, ''), 120_000);
 
 test('setting on: a dry run publishes nothing and still refuses refresh_diverged', () => each(async f => {
   const local = diverge(f);

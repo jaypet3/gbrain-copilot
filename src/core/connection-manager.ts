@@ -38,6 +38,7 @@
 
 import postgres from '#postgres'
 import { traceSqlOptions } from './sql-trace.ts';
+import { tlsRequiredDefaultError, withPgTls } from './pg-tls.ts';
 import { gbrainApplicationName, readPoolPipelineOptions, transactionPipelineOptions, resolvePrepare, resolveSessionTimeouts, resolvePoolSize, resolveMaxLifetimeSeconds, resolveUrlConnectTimeout, resolveSharedTypes, resolveArrayTypes, endPoolBounded, poolHealthOptions, type PoolHealthHooks } from './db.ts';
 import { redactPgUrl } from './url-redact.ts';
 import { logConnectionEvent } from './connection-audit.ts';
@@ -48,6 +49,9 @@ import { settingsConnectionOptions } from './embedded-engine.ts';
 export { deriveDirectUrl, deriveSessionPoolerUrl, isSupabasePoolerUrl };
 
 export type Sql = ReturnType<typeof postgres>;
+/** What the direct pool's open probe read: its backend pid, the pids the driver held then, and the server it reached. */
+export interface DirectProbe { pid: number; driverPids: number[] | null; database: string | null; systemIdentifier: string | null; postmasterStart: string | null }
+const driverPids = (pool: Sql): unknown[] => [(pool as unknown as { backend_pids?: unknown }).backend_pids ?? []].flat();
 
 export interface ConnectionManagerOpts {
   /** Primary URL — usually the pooler (port 6543) on Supabase. */
@@ -177,6 +181,7 @@ export class ConnectionManager {
   private _readPoolOwnedExternally: boolean;
   private _directInit: Promise<Sql | null> | null = null;
   private _directPool: Sql | null = null;
+  private readonly _probes = new WeakMap<Sql, DirectProbe>();
   private _killSwitch: boolean;
   private _directUrl: string | null;
   private _isSupabase: boolean;
@@ -186,6 +191,8 @@ export class ConnectionManager {
   /** #1915: single-flight guard for the session-pooler retry. */
   private _sessionInit: Promise<Sql> | null = null;
   private _sessionFallbackLogged = false;
+  /** #8478: bumped by disconnect() and retire(); a pool whose init began in an earlier epoch has no owner. */
+  private _epoch = 0;
 
   constructor(opts: ConnectionManagerOpts) {
     this.opts = opts;
@@ -238,6 +245,12 @@ export class ConnectionManager {
    */
   peekReadPool(): Sql | null { return this._readPool; }
 
+  /** The direct pool when it is already open, else null; never opens it (the shadow seal reads its connections' pids). */
+  peekDirectPool(): Sql | null { return this._directPool; }
+
+  /** What the open direct pool's probe read (`initDirectPool`), else null; never opens it (recorded, not trusted by the shadow seal). */
+  peekDirectProbe(): DirectProbe | null { return (this._directPool && this._probes.get(this._directPool)) ?? null; }
+
   /**
    * Set the read pool. Used by db.ts:connect or PostgresEngine.connect when
    * they own the pool externally (and connection-manager is just routing).
@@ -274,7 +287,7 @@ export class ConnectionManager {
     if (Object.keys(timeouts).length > 0) opts.connection = timeouts;
     const prepare = resolvePrepare(this.opts.url);
     if (typeof prepare === 'boolean') opts.prepare = prepare;
-    this._readPool = postgres(this.opts.url, traceSqlOptions(opts, 'read'));
+    this._readPool = postgres(this.opts.url, traceSqlOptions(withPgTls(this.opts.url, opts), 'read'));
     logConnectionEvent({ pool: 'read', op: 'init' });
     return this._readPool;
   }
@@ -322,14 +335,12 @@ export class ConnectionManager {
 
   private async getDirectPool(): Promise<Sql> {
     if (this._directPool) return this._directPool;
+    const epoch = this._epoch;
     // A1: cache the Promise so concurrent first callers await the same init.
     if (!this._directInit) {
-      this._directInit = this.initDirectPool().then(pool => {
-        this._directPool = pool;
-        return pool;
-      }).catch(err => {
+      this._directInit = this.initDirectPool().then(pool => this.adoptDirectPool(pool, epoch)).catch(err => {
         // Reset cache on failure so next caller can retry.
-        this._directInit = null;
+        if (this._epoch === epoch) this._directInit = null;
         throw err;
       });
     }
@@ -337,6 +348,8 @@ export class ConnectionManager {
     try {
       pool = await this._directInit;
     } catch (err) {
+      // #8478: a manager closed while this init was in flight starts no fallback.
+      if (this._epoch !== epoch) throw err;
       // #1641: the derived direct host (db.<ref>.supabase.co) is IPv6-only
       // without Supabase's IPv4 add-on. On IPv4-only networks the direct
       // pool can never connect — permanently fall back to the read pool
@@ -365,10 +378,7 @@ export class ConnectionManager {
             if (sessionUrl && sessionUrl !== this._directUrl) {
               const prevHost = this._directUrl ? this.hostOnly(this._directUrl) : 'unknown host';
               this._directUrl = sessionUrl;
-              this._sessionInit = this.initDirectPool().then(p => {
-                this._directPool = p;
-                return p;
-              });
+              this._sessionInit = this.initDirectPool().then(p => this.adoptDirectPool(p, epoch));
               const p = await this._sessionInit;
               if (!this._sessionFallbackLogged) {
                 this._sessionFallbackLogged = true;
@@ -380,7 +390,8 @@ export class ConnectionManager {
               }
               return p;
             }
-          } catch {
+          } catch (sessionErr) {
+            if (this._epoch !== epoch) throw sessionErr;
             // Session pooler also failed → fall through to the #1641
             // read-pool kill-switch below (the original behavior).
           }
@@ -405,6 +416,16 @@ export class ConnectionManager {
     return pool;
   }
 
+  /** #8478: a pool that finished opening after disconnect() or retire() is ended here; nobody else holds it. */
+  private async adoptDirectPool(pool: Sql, epoch: number): Promise<Sql> {
+    if (this._epoch !== epoch) {
+      await endPoolBounded(pool);
+      throw Object.assign(new Error('connection-manager: the direct pool finished opening after this manager was closed'), { code: 'CONNECTION_ENDED' });
+    }
+    this._directPool = pool;
+    return pool;
+  }
+
   private async initDirectPool(): Promise<Sql> {
     if (!this._directUrl) {
       throw new Error('connection-manager: cannot init direct pool — no direct URL');
@@ -421,6 +442,7 @@ export class ConnectionManager {
       // here, so the prepare-cache invalidation issue doesn't apply.
       prepare: true,
       onnotice: process.env.GBRAIN_PG_NOTICES === '1' ? undefined : () => {},
+      onclose: () => { if (pool) this._probes.delete(pool); }, // any direct connection closed: nothing in this pool is proven again
       ...poolHealthOptions({ ...this.opts.health?.('direct'), onpoisoned: (status: string) => this.opts.onpoisoned?.('direct', status) }, String(DDL_STMT_TIMEOUT_MS)),
       shared_types: resolveSharedTypes(this._directUrl),
       array_types: resolveArrayTypes(this._directUrl),
@@ -436,10 +458,23 @@ export class ConnectionManager {
     };
     const t0 = Date.now();
     let pool: Sql | null = null;
+    let directOpts: Record<string, unknown> = opts;
     try {
-      pool = postgres(this._directUrl, traceSqlOptions(this.opts.settingsConnection ? { ...opts, ...settingsConnectionOptions(this._directUrl) } : opts, 'direct'));
-      // Probe to validate connectivity early.
-      await pool`SELECT 1`;
+      directOpts = this.opts.settingsConnection ? { ...opts, ...settingsConnectionOptions(this._directUrl) } : opts;
+      pool = postgres(this._directUrl, traceSqlOptions(withPgTls(this._directUrl, directOpts), 'direct'));
+      // Probe to validate connectivity early. It also records which backend and server it reached (peekDirectProbe); the
+      // shadow seal trusts none of it until the driver proves each socket. A server identity the role may not read leaves
+      // those fields null and opens the pool all the same. A login that may not run pg_backend_pid() or current_database()
+      // opens it with SELECT 1 and records no probe (the lane owner's ruling readiness-10635:1602-PST); the seal checks
+      // every direct connection as any other either way.
+      // Only a statement the server denies (42501 or 42883 at severity ERROR) falls back; any other error (a login refused at
+      // startup, which is FATAL, a lost connection, a timeout) rejects the open unchanged, as the plain SELECT 1 probe did.
+      const denied = <T>(next: () => Promise<T>) => (err: unknown) => { const e = err as { code?: unknown; severity?: unknown; severity_local?: unknown } | null; if ((e?.code === '42501' || e?.code === '42883') && (e.severity ?? e.severity_local) === 'ERROR') return next(); throw err; };
+      const [can] = await pool`SELECT pg_backend_pid() AS pid, current_database()::text AS db, has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE') AS can`.catch(denied(() => pool!`SELECT pg_backend_pid() AS pid, current_database()::text AS db`.catch(denied(() => pool!`SELECT 1`.then(() => []))))); // silent-read-ok: a denied privilege check leaves the direct pool unproven
+      const before = driverPids(pool);
+      const [row] = can?.can ? await pool`SELECT pg_backend_pid() AS pid, current_database()::text AS db, (SELECT system_identifier FROM pg_catalog.pg_control_system())::text AS sysid, extract(epoch FROM pg_catalog.pg_postmaster_start_time())::text AS started`.catch(denied(async () => [can])) : [can]; // silent-read-ok: a denied identity read leaves the direct pool unproven
+      const held = [before, driverPids(pool)].every((p) => p.length === 1 && p[0] === Number(row?.pid)); // one connection, the one that read it all
+      if (row) this._probes.set(pool, { pid: Number(row?.pid), driverPids: held ? [Number(row?.pid)] : null, database: row?.db ?? null, systemIdentifier: row?.sysid ?? null, postmasterStart: row?.started ?? null });
       logConnectionEvent({
         pool: 'ddl',
         op: 'init',
@@ -457,7 +492,7 @@ export class ConnectionManager {
         duration_ms: Date.now() - t0,
         error: { message: err instanceof Error ? err.message : String(err) },
       });
-      throw err;
+      throw (this._directUrl ? await tlsRequiredDefaultError(this._directUrl, err, directOpts) : null) ?? err;
     }
   }
 
@@ -494,10 +529,12 @@ export class ConnectionManager {
     // instance/module pool is added downstream) and neither can hang teardown
     // past the CLI's 10s force-exit. endPoolBounded never throws.
     const ends: Promise<void>[] = [];
+    this._epoch++;
+    this._sessionInit = null;
+    this._directInit = null;
     if (this._directPool) {
       ends.push(endPoolBounded(this._directPool));
       this._directPool = null;
-      this._directInit = null;
     }
     if (this._readPool && !this._readPoolOwnedExternally) {
       ends.push(endPoolBounded(this._readPool));
@@ -509,6 +546,8 @@ export class ConnectionManager {
   /** Ends a manager a reconnect superseded once its in-flight work finishes, with no hard bound (a long hold such as CREATE INDEX CONCURRENTLY completes). */
   retire(): void {
     const pools = [this._directPool, this._readPoolOwnedExternally ? null : this._readPool];
+    this._epoch++;
+    this._sessionInit = null;
     this._directPool = null;
     this._directInit = null;
     this._readPool = null;

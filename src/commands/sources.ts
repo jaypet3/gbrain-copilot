@@ -20,6 +20,7 @@
  *   gbrain sources unfederate <id> — sources.config.federated = false
  *   gbrain sources mirror-readonly|mirror-writable <id> — sources.config.mirror_read_only (#5409)
  *   gbrain sources refresh <id> — drained worktree-wide ff-only refresh on a managed brain (F0)
+ *   gbrain sources git-reconcile [<id>...] — idempotent publish/fast-forward of every source checkout (sources-git-reconcile.ts)
  *   gbrain sources git-gap <id> — read-only census of the database against the commit at HEAD (sources-git-gap.ts)
  *   gbrain sources reindex <id> --from-git — a strict source's re-derive from Git, preview then apply (sources-reindex.ts)
  *   gbrain sources canonical <id> --to git|mixed — convert a source to git-canonical or back, preview then apply (sources-canonical.ts)
@@ -58,8 +59,8 @@ import {
 } from '../core/sources-ops.ts';
 import { isValidRepoName } from '../core/github-source.ts';
 import { ALL_GOOGLE_SERVICES, DEFAULT_CALENDAR_ID } from '../core/google/types.ts';
-import { defaultGoogleAddTuning, parseGoogleAddFlag } from './sources-google-flags.ts';
-import { noGrantFloorNext } from './sources-add-next.ts';
+import { defaultGoogleAddTuning, parseGoogleAddFlag, parseGoogleIngestTiersFlag, preflightGoogleAccess } from './sources-google-flags.ts';
+import { noGrantFloorNext, reportAddOutcome } from './sources-add-next.ts';
 import {
   resolveSourceWithTier,
   SOURCE_TIER_NAMES,
@@ -147,18 +148,22 @@ async function countPages(engine: BrainEngine, sourceId: string): Promise<number
 
 async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
   const apiKind = args.includes('--kind') ? args[args.indexOf('--kind') + 1] : undefined;
-  if (args[0] && (apiKind === 'meetings' || apiKind === 'slack')) return (await import('./sources-add-api.ts')).runApiSourceAdd(engine, args);
+  if (args[0] && (apiKind === 'meetings' || apiKind === 'slack' || apiKind === 'imessage' || apiKind === 'apple-contacts')) return (await import('./sources-add-api.ts')).runApiSourceAdd(engine, args);
   const id = args[0];
   if (!id) {
     console.error(
-      'Usage: gbrain sources add <id> [--path <path> | --url <https-url> | --kind github|google|meetings|slack] ' +
+      'Usage: gbrain sources add <id> [--path <path> | --url <https-url> | --kind github|google|meetings|slack|imessage|apple-contacts] ' +
         '[--name <display>] [--federated|--no-federated] [--clone-dir <path>] [--force] [--json]\n' +
         '       github kind: [--token-env <env>] [--scope auto|repos] ' +
         '[--repos owner/name,...] [--dir <path>] ' +
         '[--app-id <n> --app-pem <path>] [--app-install <n>]\n' +
         '       google kind: --account <email> [--services gmail,calendar,contacts] ' +
         '[--history-days <n>] [--future-days <n>] [--loops-exclude-labels <a,b>] [--contacts-dir <dir>] [--calendar-id <id>] [--dir <path>]   (connect first: gbrain google connect)\n' +
-        '                    [--access vault|command|env] [--token-command "<cmd>"] [--token-env <VAR>]   (non-vault Google access: gog/gcloud/gateway)',
+        '                    [--access vault|command|env] [--token-command "<cmd>"] [--token-env <VAR>]   (non-vault Google access: gog/gcloud/gateway)\n' +
+        '                    [--access gbrainio] [--gbrainio-command <path>]   (Gmail read through a gbrain.io terminal)\n' +
+        '                    [--private-senders-file <path>]   (threads with these addresses or @domains become owner-only pages)\n' +
+        '                    [--ingest-tiers | --no-ingest-tiers]   (sort Gmail threads into tiers before import; default on for gbrainio only)\n' +
+        '       apple-contacts kind: --helper-host <host> --token-file <0600 json> [--helper-port <port>] [--proxy socks5h://host:port] [--contacts-dir <dir>] [--record git|database] [--dir <path>]',
     );
     process.exit(2);
   }
@@ -233,6 +238,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
         .filter(Boolean);
       continue;
     }
+    if (parseGoogleIngestTiersFlag(a, gTuning)) continue;
     if (parseGoogleAddFlag(a, args[i + 1], gTuning)) { i++; continue; }
     if (a === '--scope') {
       const scope = args[++i];
@@ -286,6 +292,10 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
     console.error('Error: --kind google is mutually exclusive with --url, --path, and --kind github.');
     process.exit(2);
   }
+  if (!gKind && gTuning.ingestTiers !== undefined) {
+    console.error(`Error: --${gTuning.ingestTiers ? '' : 'no-'}ingest-tiers requires --kind google.`);
+    process.exit(2);
+  }
   if (gKind && !gAccount) {
     console.error(
       'Error: --kind google requires --account <email> (a connected Google account).\n' +
@@ -336,51 +346,8 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
         );
       }
     } catch { /* preflight is best-effort */ }
-    // Access-mode validation (default vault). command/env let a stack that
-    // already holds Google access (gog, gcloud, a credential gateway) drive
-    // this source without gbrain's OAuth flow; --account stays required as
-    // the IDENTITY (From/To matching, deep-link authuser).
-    if (gAccess !== undefined && !['vault', 'command', 'env'].includes(gAccess)) {
-      console.error(`Error: unknown --access "${gAccess}". Valid: vault, command, env.`);
-      process.exit(2);
-    }
-    if (gAccess === 'command' && !gTokenCommand?.trim()) {
-      console.error('Error: --access command requires --token-command "<cmd that prints an access token>".');
-      process.exit(2);
-    }
-    if (gAccess === 'env' && !gTokenEnv?.trim()) {
-      console.error('Error: --access env requires --token-env <ENV_VAR_NAME>.');
-      process.exit(2);
-    }
-    if ((gTokenCommand || gTokenEnv) && (gAccess === undefined || gAccess === 'vault')) {
-      console.error('Error: --token-command/--token-env require --access command or --access env.');
-      process.exit(2);
-    }
-    if (gAccess === undefined || gAccess === 'vault') {
-      // Fail fast at registration when the account has no vault entry — the
-      // alternative is a source that errors on every sync.
-      const { openVault, credentialId } = await import('../core/creds/vault.ts');
-      const entry = await openVault().get(credentialId('google', gAccount!));
-      if (!entry) {
-        console.error(
-          `Error: no connected Google account "${gAccount}" in the credential vault.\n` +
-            `Connect it first: gbrain google connect --account ${gAccount}\n` +
-            `(or use another access mode: --access command --token-command "<cmd>" | --access env --token-env <VAR>)`,
-        );
-        process.exit(2);
-      }
-    } else if (gAccess === 'command') {
-      // Probe the command once at registration so a typo fails HERE, not on
-      // every future sync. Best-effort: a transient failure only warns.
-      try {
-        const { CommandAccessProvider } = await import('../core/google/access.ts');
-        await new CommandAccessProvider(gTokenCommand!).getAccessToken();
-      } catch (e) {
-        console.error(`Warning: token command probe failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)}) — the source is registered, but sync will fail until the command works.`);
-      }
-    } else if (gAccess === 'env' && !(process.env[gTokenEnv!] ?? '').trim()) {
-      console.error(`Warning: $${gTokenEnv} is not set in this shell — sync will fail until it carries a live access token.`);
-    }
+    await preflightGoogleAccess({ access: gAccess, tokenCommand: gTokenCommand, tokenEnv: gTokenEnv, account: gAccount!,
+      services: args.includes('--services') ? gServices : null, tuning: gTuning });
   }
   if (ghKind && ghScope === 'repos' && ghRepos.length === 0) {
     console.error('Error: --scope repos requires --repos owner/name,owner/name.');
@@ -429,10 +396,10 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
       ? {
           google: {
             account: gAccount!,
-            services: gServices,
+            services: gAccess === 'gbrainio' ? ['gmail'] : gServices,
             ...gTuning,
             dir: ghDir ?? defaultCloneDir(`${id}-google`),
-            access: (gAccess ?? 'vault') as 'vault' | 'command' | 'env',
+            access: (gAccess ?? 'vault') as 'vault' | 'command' | 'env' | 'gbrainio',
             tokenCommand: gTokenCommand,
             tokenEnv: gTokenEnv,
           },
@@ -462,7 +429,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
   say(
     `  federated: ${fed}${fed ? ' — appears in cross-source default search' : ' — only searched when explicitly named via --source'}`,
   );
-  if (!fed && federated === null) console.error(`Warning: source "${id}" is not federated. A remote token or agent connection with no source grant cannot read its pages, so its searches leave them out. Run \`gbrain sources federate ${id}\` to let every such connection read it, or grant one token with \`gbrain auth rescope --token <name> --sources ${id}\`.`);
+  const notices = await reportAddOutcome({ id, chosen: ghKind || gKind ? true : federated, federated: fed, path: finalRemoteUrl || ghKind || gKind ? null : created.local_path, json, say });
   const next = !fed && federated === null ? await noGrantFloorNext(engine, id).catch(() => null) : null;
   if (next) say(`  next: ${next.command} — ${next.why}`);
   if (ghKind || gKind) {
@@ -498,7 +465,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
       console.error(`         Run \`gbrain sources harden ${id}\` to retry.`);
     }
   }
-  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}) }));
+  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}), ...(notices ? { notices } : {}) }));
 }
 
 /**
@@ -604,7 +571,7 @@ function deriveBrainId(created: OpsSourceRow, localPath: string): string {
 // wrapper only parses args, resolves <id> → local_path, and maps statuses
 // to exit codes:
 //   0  pushed / skipped (push already in flight — clean single-flight skip)
-//   5  blocked (secrets / tracked deny-glob) or refused (unverified remote)
+//   5  blocked (secrets / tracked deny-glob / the commits it would push) or refused (unverified remote)
 //   1  pull conflict / push failure / other error
 
 async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
@@ -614,10 +581,12 @@ async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
   let message: string | undefined;
   let allowUnverified = false;
   let json = false;
+  let scanTimeout: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--path') { path = args[++i]; continue; }
+    if (a === '--scan-timeout') { scanTimeout = args[++i] ?? ''; continue; }
     if (a === '--branch') { branch = args[++i]; continue; }
     if (a === '--message') { message = args[++i]; continue; }
     if (a === '--allow-unverified-remote') { allowUnverified = true; continue; }
@@ -627,8 +596,8 @@ async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
     process.exit(2);
   }
 
-  if ((!id && !path) || (id && path)) {
-    console.error('Usage: gbrain sources push [<id> | --path <dir>] [--branch <b>] [--message <m>] [--allow-unverified-remote] [--json]');
+  if ((!id && !path) || (id && path) || (scanTimeout !== undefined && !/^[1-9]\d{0,5}$/.test(scanTimeout))) {
+    console.error('Usage: gbrain sources push [<id> | --path <dir>] [--branch <b>] [--message <m>] [--allow-unverified-remote] [--scan-timeout <seconds>] [--json]');
     process.exit(2);
   }
 
@@ -656,6 +625,7 @@ async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
     pullStrategy,
     commitMessage: message,
     allowUnverifiedRemote: allowUnverified,
+    ...(scanTimeout ? { scanTimeoutMs: Number(scanTimeout) * 1000 } : {}),
     logger: (l) => console.error(`[gbrain] ${l}`),
   });
 
@@ -705,6 +675,13 @@ async function runPush(engine: BrainEngine, args: string[]): Promise<void> {
     case 'refused_visibility':
       if (!json) {
         console.error(`PUSH REFUSED: ${res.reason}`);
+      }
+      process.exit(5);
+      break;
+    case 'blocked_history':
+      if (!json) {
+        console.error(`Error [${res.code}]: ${res.reason?.replace(/^\S+: /, '')}`);
+        if (res.suggestion) console.error(`Fix: ${res.suggestion}`);
       }
       process.exit(5);
       break;
@@ -776,8 +753,7 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
   const yes = args.includes('--yes');
   const dryRun = args.includes('--dry-run');
   const confirmDestructive = args.includes('--confirm-destructive');
-  const _keepStorage = args.includes('--keep-storage');
-  void _keepStorage;
+  const keepStorage = args.includes('--keep-storage');
 
   if (id === 'default') {
     console.error('Error: cannot remove the "default" source (it backs the pre-v0.17 brain).');
@@ -792,8 +768,12 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
 
   // v0.26.5: Impact preview + destructive guard
   const impact = await assessDestructiveImpact(engine, id);
+  const appleContacts = parseConfig(src.config).kind === 'apple-contacts';
   if (impact) {
     console.log(formatImpact(impact));
+    if (appleContacts) console.log(`  ${await (await import('../core/apple-contacts/person-facts.ts')).countPersonFacts(engine, id)} company, job title and group row(s) on person pages are retired first.`);
+    const ownedFiles = await (await import('../core/owned-folder/remove.ts')).previewOwnedRemoval(engine, id);
+    if (ownedFiles) console.log(`  ${ownedFiles} chat-day file(s) in .gbrain-owned/${id}/ ${keepStorage ? 'stay (--keep-storage)' : 'are removed in one commit; the remote history still holds what was pushed'}.`);
 
     if (dryRun) {
       console.log('(dry-run; no side effects)');
@@ -830,9 +810,10 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
   // catch-and-retry degrade inside a tx; missing table ⇒ empty column set ⇒
   // no FK ⇒ skip); the FK constraint itself is the backstop for a
   // registration committing between the re-check and the DELETE.
+  // GST-3022: an owned-folder source's files leave its folder in one commit first (Git is the parent); a failure keeps the row.
   class SourceReferencedError extends Error {}
   try {
-    await engine.transaction(async (tx) => {
+    await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, { keep: keepStorage }, () => engine.transaction(async (tx) => {
       const cols = await preflightOauthClientColumns(sqlQueryForEngine(tx));
       if (cols.has('source_id')) {
         // PHYSICAL count (no deleted_at filter): the FK ignores soft-deletion.
@@ -843,7 +824,7 @@ async function runRemove(engine: BrainEngine, args: string[]): Promise<void> {
         if (Number(rows[0]?.n ?? 0) > 0) throw new SourceReferencedError();
       }
       await deleteSourceRow(tx, id);
-    });
+    }));
   } catch (e) {
     const code = typeof e === 'object' && e !== null && 'code' in e ? String((e as { code?: unknown }).code) : '';
     if (e instanceof SourceReferencedError || code === '23503') {
@@ -998,6 +979,9 @@ async function runRestore(engine: BrainEngine, args: string[]): Promise<void> {
 
   console.log(`Source "${id}" restored. ${noFederate ? 'Not re-federated.' : 'Re-federated.'}`);
   console.log(`All pages, chunks, and embeddings are intact.`);
+  const exposure = await import('../core/access/federation-exposure.ts');
+  const exposed = await exposure.remotePagesFederationExposesOrWarn(engine, id, !noFederate && id !== 'default' && isFederated((await fetchSource(engine, id))?.config));
+  if (exposed) console.error(exposure.pagesExposedLines(id, exposed).join('\n'));
 
   // T4 (eng-review): if the source has a remote_url AND its clone dir was
   // autopurged (e.g. operator rm -rf'd $GBRAIN_HOME/clones/), re-clone
@@ -1055,7 +1039,7 @@ async function runPurge(engine: BrainEngine, args: string[]): Promise<void> {
       process.exit(5);
     }
 
-    await deleteSourceRow(engine, id);
+    await (await import('../core/owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, {}, () => deleteSourceRow(engine, id));
     console.log(`Permanently deleted source "${id}" (${impact.pageCount} pages cascaded).`);
     return;
   }
@@ -1163,7 +1147,7 @@ function runDetach(): void {
 // ── Subcommand: federate / unfederate ───────────────────────
 
 async function runFederate(engine: BrainEngine, args: string[], value: boolean): Promise<void> {
-  const id = args[0];
+  const id = args.find(a => !a.startsWith('-')), json = args.includes('--json'), say = json ? console.error : console.log;
   if (!id) {
     console.error(`Usage: gbrain sources ${value ? 'federate' : 'unfederate'} <id>`);
     process.exit(2);
@@ -1175,18 +1159,24 @@ async function runFederate(engine: BrainEngine, args: string[], value: boolean):
   }
   // GST-1113: the mark check and the config write hold the source row, so a concurrent --attest-sources mark commits
   // before (and federate refuses) or after (and sees federated, so it refuses), never between them.
-  await engine.transaction(async tx => {
+  const wasFederated = await engine.transaction(async tx => {
     const [row] = await tx.executeRaw<{ config: unknown }>('SELECT config FROM sources WHERE id = $1 FOR UPDATE', [id]);
     if (value) await (await import('../core/access/attest-sources.ts')).assertNotScopeSource(tx, id);
-    const config = parseConfig(row?.config ?? src.config);
+    const config = parseConfig(row?.config ?? src.config), before = isFederated(config);
     config.federated = value;
     await tx.executeRaw(
       `UPDATE sources SET config = $1::text::jsonb WHERE id = $2`,
       [JSON.stringify(normalizeSourceConfig(config)), id],
     );
+    return before;
   });
-  console.log(`Source "${id}" is now ${value ? 'federated (appears in cross-source default search)' : 'isolated (only searched when explicitly named)'}.`);
-
+  say(`Source "${id}" is now ${value ? 'federated (appears in cross-source default search)' : 'isolated (only searched when explicitly named)'}.`);
+  if (value && !wasFederated) for (const line of await (await import('../core/grants/shared-exposure.ts')).federateReaderLines(engine, id)) say(line); // GST-2898
+  const exposure = await import('../core/access/federation-exposure.ts');
+  const exposed = await exposure.remotePagesFederationExposesOrWarn(engine, id, value && id !== 'default' && !wasFederated);
+  if (exposed) console.error(exposure.pagesExposedLines(id, exposed).join('\n'));
+  const keys = value ? [] : await (await import('./access-serves.ts')).keysStillReadingNotice(engine, id, say);
+  if (json) console.log(JSON.stringify({ id, federated: value, ...(exposed ? { pages_exposed: exposed } : {}), ...(keys.length ? { keys_still_reading: keys } : {}) }));
   // v0.40 D19: auto-submit embed-backfill when coverage < 100%. Federation
   // flip is a moment when the user explicitly opted into seeing this source
   // in default search; un-embedded chunks would hide content from the very
@@ -1206,17 +1196,17 @@ async function runFederate(engine: BrainEngine, args: string[], value: boolean):
     const sub = await submitEmbedBackfill(engine, id, { reason: 'federation_flip' });
     if (sub.status === 'submitted') {
       const missing = m.total_chunks - m.embedded_chunks;
-      console.log(`  → embed-backfill job ${sub.jobId} queued for missing ${missing} chunks.`);
+      say(`  → embed-backfill job ${sub.jobId} queued for missing ${missing} chunks.`);
     } else if (sub.status === 'cooldown') {
-      console.log(`  → embed-backfill skipped (cooldown). Manually trigger with: gbrain jobs submit embed-backfill --params '{"sourceId":"${id}"}'`);
+      say(`  → embed-backfill skipped (cooldown). Manually trigger with: gbrain jobs submit embed-backfill --params '{"sourceId":"${id}"}'`);
     } else if (sub.status === 'spend_capped') {
-      console.log(`  → embed-backfill skipped (24h spend cap $${sub.spendCapUsd} reached for this source).`);
+      say(`  → embed-backfill skipped (24h spend cap $${sub.spendCapUsd} reached for this source).`);
     } else if (sub.status === 'no_worker_surface') {
-      console.log(`  → embed-backfill not queued (${sub.engineKind} has no recognized persistent worker); run: gbrain embed --stale --source ${id}`);
+      if (await (await import('../core/embedding-disabled.ts')).embeddingsDisabled(engine)) say('  → embed-backfill not queued: embedding is disabled on this brain (keyless by choice; keyword search works).'); else say(`  → embed-backfill not queued (${sub.engineKind} has no recognized persistent worker); run: gbrain embed --stale --source ${id}`);
     } else if (sub.status === 'stalled') {
-      console.log(`  → embed-backfill not queued: the last ${sub.failures} runs failed on the same blocked pages with nothing embedded. See: gbrain doctor --only embed_backfill_stalled`);
+      say(`  → embed-backfill not queued: the last ${sub.failures} runs failed on the same blocked pages with nothing embedded. See: gbrain doctor --only embed_backfill_stalled`);
     } else if (sub.status === 'embedding_disabled') {
-      console.log('  → embed-backfill not queued: embedding is disabled on this brain (keyless by choice; keyword search works).');
+      say('  → embed-backfill not queued: embedding is disabled on this brain (keyless by choice; keyword search works).');
     } else { sub satisfies never; }
   } catch (err) {
     // Federation flip already succeeded; embed-backfill is a follow-up nicety.
@@ -1280,13 +1270,16 @@ async function runStatus(engine: BrainEngine, rawArgs: string[]): Promise<void> 
   const movementView = await import('../core/persistence/sync-movement.ts');
   const movement = new Map((await movementView.readSourceMovement(engine, { sourceIds: sources.map(source => source.id) }).catch(() => [])).map(m => [m.source_id, m]));
   const upstreamView = await import('../core/sync-upstream-rewrite.ts'), upstream = new Map((await upstreamView.readUpstreamDivergences(engine, sources.map(source => source.id))).map(u => [u.source_id, upstreamView.renderUpstreamDivergence(u)])); const watermarkView = await import('../core/persistence/applied-watermark.ts'), watermarks = new Map(await Promise.all(sources.map(async source => [source.id, await watermarkView.readAppliedWatermark(engine, source.id).catch(() => null)] as const)));
+  const publishOff = new Set(await (await import('../core/persistence/worktree-refresh.ts')).publishOptedOut(engine, sources.map(source => source.id)));
+  const pagesView = await import('../core/owned-folder/status.ts'), pagesIn = await pagesView.readPagesIn(engine, sources.map(source => source.id)).catch(() => new Map<string, never>());
   if (json) {
     const enriched = metrics.map((m) => ({
       ...m,
+      ...(publishOff.has(m.source_id) ? { auto_reconcile: false } : {}),
       sync_running: syncRunning.has(m.source_id),
       sync_holder: syncRunning.get(m.source_id) ?? null,
       ...(ingestion.get(m.source_id) ? { ingestion: ingestion.get(m.source_id) } : {}),
-      ...(connectors.get(m.source_id) ? { connector: connectors.get(m.source_id) } : {}),
+      ...(connectors.get(m.source_id) ? { connector: connectors.get(m.source_id) } : {}), ...(pagesIn.get(m.source_id) ? { pages_in: pagesIn.get(m.source_id) } : {}),
       ...(backlog.get(m.source_id) ? { managed_backlog: backlog.get(m.source_id) } : {}),
       ...(movement.get(m.source_id) ? { data_moving: movement.get(m.source_id)!.data_moving, not_moving_since: movement.get(m.source_id)!.not_moving_since,
         movement_state: movement.get(m.source_id)!.movement_state, movement: movement.get(m.source_id) } : {}),
@@ -1331,10 +1324,12 @@ async function runStatus(engine: BrainEngine, rawArgs: string[]): Promise<void> 
   }
   console.log('');
   for (const [sourceId, status] of connectors) for (const line of statusView.connectorStatusLines(sourceId, status)) console.log(line);
+  for (const [sourceId, p] of pagesIn) console.log(pagesView.pagesInLine(sourceId, p));
   for (const [sourceId, status] of gitHolds) for (const line of statusView.gitHoldStatusLines(sourceId, status)) console.log(line);
   for (const b of backlog.values()) console.log(`  ${drainMod.formatManagedSyncBacklog(b)}`);
   for (const m of movement.values()) { const line = movementView.formatSourceMovement(m); if (line) console.log(`  ${line}`); } for (const w of watermarks.values()) if (w) console.log(`  ${watermarkView.formatAppliedWatermark(w)}`);
   for (const [sourceId, notices] of uncommitted) for (const line of uncommittedView.uncommittedFenceRepairLines(sourceId, notices)) console.log(line);
+  for (const id of publishOff) console.log(`  ${id}: automatic publishing is off (sources.auto_reconcile.source.${id} false): git-reconcile and refresh never push its local commits; sync goes on`);
   for (const view of sharedSkills.values()) if (view && (only || view.configured === false || view.parked)) for (const line of sharedSkillsView.sharedSkillsStatusLines(view)) console.log(`  ${line}`);
   for (const m of metrics) {
     const warns: string[] = [];
@@ -1924,10 +1919,14 @@ export async function runSources(engine: BrainEngine, args: string[]): Promise<v
     case 'federate':   return runFederate(engine, rest, true);
     case 'unfederate': return runFederate(engine, rest, false);
     case 'mirror-readonly': case 'mirror-writable': return (await import('./sources-mirror.ts')).runMirrorMode(engine, rest, sub === 'mirror-readonly');
+    case 'record-origin': return (await import('./sources-record-origin.ts')).runRecordOrigin(engine, rest);
     case 'set-strategy': return (await import('./sources-strategy.ts')).runSetStrategy(engine, rest);
     case 'set-pull-strategy': return (await import('./sources-pull-strategy.ts')).runSetPullStrategy(engine, rest);
     case 'set-sync':   return (await import('./sources-sync-enabled.ts')).runSetSync(engine, rest);
+    case 'set-extract-atoms': return (await import('./sources-extract-atoms.ts')).runSetExtractAtoms(engine, rest);
+    case 'rebind':     return (await import('./sources-rebind.ts')).runRebind(engine, rest);
     case 'refresh':    return (await import('./sources-refresh.ts')).runSourcesRefresh(engine, rest);
+    case 'git-reconcile': return (await import('./sources-git-reconcile.ts')).runSourcesReconcile(engine, rest);
     case 'git-gap':    return (await import('./sources-git-gap.ts')).runSourcesGitGap(engine, rest);
     case 'host-repo':  return (await import('./sources-host-repo.ts')).runHostRepo(engine, rest);
     case 'guard':      return (await import('./sources-guard.ts')).runSourcesGuard(engine, rest);
@@ -1950,7 +1949,10 @@ export async function runSources(engine: BrainEngine, args: string[]): Promise<v
     // v0.40.3.0 contextual retrieval (from master)
     case 'set-cr-mode': return runSetCrMode(engine, rest);
     case 'set-calendar': return (await import('./sources-set-calendar.ts')).runSetCalendar(engine, rest);
+    case 'set-access': return (await import('./sources-set-access.ts')).runSetAccess(engine, rest);
     case 'set-trust':  { const { runSetTrust } = await import('./sources-trust.ts'); return runSetTrust(engine, rest); }
+    case 'set-precedence': { const { runSetPrecedence } = await import('./sources-precedence.ts'); return runSetPrecedence(engine, rest); }
+    case 'writers':    { const { runSourcesWriters } = await import('./sources-writers.ts'); return runSourcesWriters(engine, rest); }
     // #4739 non-destructive local_path pointer repair
     case 'set-path':   { const { runSetPath } = await import('./sources-set-path.ts'); return runSetPath(engine, rest); }
     case 'shared-skills': { const { runSourcesSharedSkills } = await import('./sources-shared-skills.ts'); return runSourcesSharedSkills(engine, rest); }
@@ -1976,7 +1978,7 @@ export async function runSources(engine: BrainEngine, args: string[]): Promise<v
 }
 
 function printHelp(): void {
-  console.log(`gbrain sources — manage multi-source brain configuration (v0.26.5)
+  console.log(`gbrain sources — manage multi-source brain configuration
 
 Subcommands:
   inspect <path> [--profile company-brain] [--json] [--out <file>]
@@ -2028,11 +2030,16 @@ Subcommands:
                                     brain needed. See docs/guides/github-source.md.
   federate <id>                     Make source appear in cross-source default search.
   unfederate <id>                   Isolate source from default search.
-  mirror-readonly <id> [--dry-run]  Read-only mirror (#5409): managed writes never touch its checkout.
+  mirror-readonly <id> [--dry-run]  Read-only mirror (#5409): page and fact writes skip its checkout.
   mirror-writable <id> [--dry-run]  Undo mirror-readonly. --dry-run previews either and writes nothing.
+  record-origin <id>... --remote|--local [--apply] [--json]
+                                    Record who added older URL sources (doctor url_source_origin); preview unless --apply.
   set-strategy <id> <markdown|code|auto>  Persist the sync strategy every sync of the source uses (PR #5955).
   set-pull-strategy <id> <rebase|merge>   How pulls reconcile local commits with origin (#5429); default rebase.
   set-sync <id> <on|off> [--dry-run] [--expect <on|off>]   Include or exclude the source from automatic sync (config.syncEnabled).
+  set-extract-atoms <id> <on|off> [--dry-run] [--expect <on|off>]
+                                    Include or keep the source out of provider-based atom extraction (config.extract_atoms); pages stay searchable.
+  rebind <id> [--yes]                                     Record a changed push destination for an iMessage source's folder (preview first).
   host-repo <id> --dir <path> [--push-remote <url>] [--dry-run | --expect <plan_hash>]
                                     Managed brains: host an empty source in a new bare repository with a gbrain-owned worktree; it becomes git-canonical.
   guard <id> [--install [--mode enforce] | --uninstall | --status] [--json]
@@ -2041,6 +2048,10 @@ Subcommands:
                                     Managed brains: drain writes to the source's worktree, fast-forward
                                     it to its upstream (git merge --ff-only) and sync every source bound
                                     to it. --dry-run fetches and previews only.
+  git-reconcile [<id>...] [--dry-run] [--wait <s>] [--json]
+                                    Bring every source checkout level with its upstream: publish local
+                                    commits (merged in memory, secret-scanned) and fast-forward; in sync
+                                    is a no-op. Safe to run concurrently and repeatedly.
   git-gap <id> [--sample <n>] [--json]
                                     Read-only: how far the database is from the commit at HEAD, page by page.
   reindex <id> --from-git [--dry-run | --apply --expect <hash>] [--json]
@@ -2053,7 +2064,10 @@ Subcommands:
                                     "default" to clear (NULL falls through
                                     to the global search.mode bundle).
   set-calendar <id> <calendar-id> [--yes]  Point a Google source at another calendar (ids: gbrain google calendars).
+  set-access <id> vault [--yes] [--json]  Move a Google source off the shared gbrain.io relay onto its own OAuth client.
   set-trust <id> <tier>|--clear     Trust default for this source's sync and import (operator_curated or lower).
+  set-precedence <id> <class>|--clear  Label rows from this source record, approved, curated, doc, chat or external.
+  writers <id> [--add|--remove <w>] [--clear] [--json]  Who may write a guest source (set one up: gbrain guests init).
   set-path <id> <path> [--force]    Repair a source's local_path pointer
                                     (DB column only, never touches disk).
                                     --force skips the overlapping-path guard.
@@ -2084,9 +2098,11 @@ Subcommands:
                                     Divergence-safe rebase-pull (skip-on-dirty).
                                     --path is DB-free (the harden cron's entry).
   push <id> | --path <dir> [--branch <b>] [--message <m>]
-       [--allow-unverified-remote] [--json]
+       [--allow-unverified-remote] [--scan-timeout <s>] [--json]
                                     Scan-gated add→commit→pull→push of a workspace
-                                    repo. Blocks on secret-scan findings (override
+                                    repo; every commit it pushes is scanned
+                                    (--scan-timeout: the scan's budget, default
+                                    300 s). Blocks on secret-scan findings (override
                                     per finding via .gbrain-scan-allow) and on
                                     tracked deny-list files (*.pglite, .env*,
                                     *.pem, *.key, .gbrain/**). Refuses remotes not

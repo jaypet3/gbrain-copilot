@@ -214,6 +214,7 @@ import {
 import { loadGbrainEnvFile } from './gbrain-env-file.ts';
 import { configDir } from './config.ts';
 import { bunSpawn } from './spawn.ts';
+import { noteJsonDocumentDelegated } from './json-document-delegation.ts';
 
 /**
  * Set on the sanitized re-run to `JSON {cwd, neutral}` (see "Loop guard").
@@ -371,7 +372,7 @@ function resolveRuntimePaths(execArgv: readonly string[], cwd: string): string[]
  * a compiled binary (execPath IS gbrain; the entry is a `/$bunfs/` virtual
  * path, `~BUN` on Windows).
  */
-function isScriptRuntime(): boolean {
+export function isScriptRuntime(): boolean {
   const entry = process.argv[1];
   const bunfsEntry = entry !== undefined && (/^\/\$bunfs\//.test(entry) || /[\\/]~BUN[\\/]/.test(entry));
   const devRuntime = /[/\\](bun|node)(\.exe)?$/.test(process.execPath);
@@ -540,6 +541,7 @@ async function reexecSanitized(originalCwd: string, dropped: readonly string[]):
     const signals = osConstants.signals as Record<string, number | undefined>;
     process.exit(128 + (signals[signalCode] ?? 1)); // shell convention for a signal death
   }
+  noteJsonDocumentDelegated();
   process.exit(code);
 }
 

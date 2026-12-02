@@ -36,8 +36,16 @@ scheduling surfaces — reach for these first:
   hand-rolling the dream cycle below.
 - **`gbrain jobs` / minions** — queue shell jobs or LLM subagents with retry,
   backoff, and an audit trail. See the `minion-orchestrator` skill.
-- **`gbrain autopilot`** — the long-lived background daemon that runs cycles
-  on its own cadence.
+- **`gbrain serve`** — while the agent connected to it is idle, it runs the
+  free upkeep (`gbrain maintain --unattended`) once a day, with nothing to
+  install. A source too big to finish in its short idle slices is parked after
+  30 tries and finished by the next full run. `gbrain maintain --status` shows
+  the last run and anything parked.
+- **`gbrain maintain --schedule`** — for a brain no agent opens most days:
+  installs a job that runs the same upkeep every 6 hours (launchd, a systemd
+  user timer or cron). Opt-in; preview with `--dry-run`.
+- **`gbrain autopilot`** — the long-lived background daemon that runs full
+  cycles on its own cadence, for a Postgres brain with a repo.
 - **`cron-scheduler` skill** (`skills/cron-scheduler/`) — teaches an agent to
   manage its harness's scheduler.
 - **Bootstrap session-triggered schedules** — `gbrain bootstrap` installs
@@ -73,6 +81,11 @@ those (`maintenance_lock_busy`) and the holder runs them.
 # Brain health — weekly Mondays at 6 AM. Every gbrain call goes through the
 # wrapper below (gbrain-run), never a bare `gbrain` or `bun run src/cli.ts`.
 0 6 * * 1 gbrain-run doctor --json >> /tmp/gbrain-health.log 2>&1 && gbrain-run embed --stale
+
+# Health alert — hourly. Page on the alert verdict, never on health_score:
+# exit 0 none, 17 act (alert.items carry each fix), 18 unknown (a page-class
+# check did not run fresh); page on 18 only from the second run in a row.
+17 * * * * gbrain-run doctor --alert --json > /tmp/gbrain-alert.json 2>> /tmp/gbrain-alert.err; rc=$?; case $rc in 0) ;; 17) your-notify "gbrain needs action" ;; 18) [ "$(jq -r '.alert.consecutive_unknown // 0' /tmp/gbrain-alert.json)" -ge 2 ] && your-notify "gbrain health unknown twice in a row" ;; *) your-notify "gbrain doctor --alert failed (exit $rc)" ;; esac
 
 # Autopilot health gate — daily at 7 AM. The exit code is the signal:
 # 0 fresh (or nothing installed), 1 needs attention (stale heartbeat,
@@ -144,7 +157,8 @@ Rules for the wrapper and everything that calls it:
    Set caller timeouts of at least 10 s in the shell and in the language
    runtime that runs it (a runtime's exec timeout can override the shell's
    without saying so), and turn on the [warm CLI socket](cli-socket.md) so
-   reads skip the cold start.
+   reads skip the cold start. Give fetch or push calls (`gbrain sources
+   git-reconcile`, `refresh`) 15 minutes.
 6. **Quote the env file.** A file a shell sources is shell syntax. An unquoted
    `&` in a URL ends the assignment and backgrounds the rest, so the variable
    silently keeps its old value. Quote every value, keep Postgres URLs to
@@ -477,11 +491,44 @@ echo "Dream cycle starting at $(date)"
 # Phase 2: Shipped maintenance cycle (lint, backlinks, extract, sync, embed, synthesize)
 gbrain dream
 
-# Phase 3: Surface anything the cycle flagged
-gbrain doctor --json | jq '.checks[] | select(.status=="warn")'
+# Phase 3: Surface anything that needs someone (exit 17 act, 18 unknown)
+gbrain doctor --alert --json | jq '.alert'
 
 echo "Dream cycle complete at $(date)"
 ```
+
+### Resume synthesis without processing the backlog
+
+Set `dream.synthesize.since` before turning synthesis back on. Both
+`gbrain dream` and autopilot use this inclusive cutoff. Use a calendar date
+(`YYYY-MM-DD`, midnight UTC) or an ISO-8601 timestamp (UTC if no offset is
+given). An invalid value fails the synthesize phase. Unset the key to allow
+the retained history again.
+
+```bash
+gbrain config set dream.synthesize.since 2026-09-02T12:00:00Z
+gbrain dream --dry-run --json
+gbrain config set dream.synthesize.enabled true
+```
+
+In the synthesize result, `details.since` shows the cutoff,
+`details.transcripts_discovered` counts transcripts that made it through
+discovery, and `details.synthesis_state.candidates` excludes ones already
+synthesized. A paused or cooling synthesize phase reports those counts
+without calling the triage model.
+
+Conversation pages use their frontmatter `date`; pages with no usable date
+are left out. A filename date, or a quoted date with no time of day, counts as
+the whole UTC day, so a session dated on the cutoff day stays in. Corpus files
+use a leading `YYYY-MM-DD` in the filename, then their frontmatter `date`,
+then the file's modification time. Copying or restoring a corpus without
+keeping modification times makes its undated files look new, so preview with
+`gbrain dream --dry-run --json` after a restore. The cutoff also applies to `--input` and combines with any
+`--date` / `--from` / `--to` window. For undated writeback files, those
+windows use the file's modification day in UTC.
+
+The cutoff does not delete transcripts, change extraction or cancel jobs
+already queued.
 
 ## Tricky Spots
 

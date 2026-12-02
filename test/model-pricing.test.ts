@@ -50,9 +50,9 @@ describe('CANONICAL_PRICING — table integrity', () => {
     expect(CANONICAL_PRICING['anthropic:claude-opus-4-7']).toMatchObject({ input: 5.0, output: 25.0 });
   });
 
-  test('Sonnet 5 and 5.5 present at $2/$10 (launch price became the standard rate)', () => {
+  test('Sonnet 5 and 5.5 present at $2/$10 (launch price became the standard rate); Sonnet 5.5 cache reads at $0.10 (#9775)', () => {
     expect(CANONICAL_PRICING['anthropic:claude-sonnet-5']).toMatchObject({ input: 2.0, output: 10.0 });
-    expect(CANONICAL_PRICING['anthropic:claude-sonnet-5-5']).toMatchObject({ input: 2.0, output: 10.0, cache_read: 0.2 });
+    expect(CANONICAL_PRICING['anthropic:claude-sonnet-5-5']).toEqual({ input: 2.0, output: 10.0, cache_read: 0.1, cache_write: 2.5 });
   });
 
   test('gpt-6.1-sol present at its $2/$10 list rate (the fence repair default meters exactly, #6188)', () => {
@@ -224,15 +224,15 @@ describe('DRIFT GUARD — derived views stay equal to canonical (re-hardcode tri
     }
   });
 
-  test('openai recipe expansion cost equals canonical gpt-5.6-luna input price', async () => {
+  test('openai recipe expansion cost equals canonical gpt-6-luna input price', async () => {
     // The recipe's expansion touchpoint hardcodes a per-1M cost with a
-    // "gpt-5.6-luna baseline" comment; the canonical table is the single
+    // "gpt-6-luna baseline" comment; the canonical table is the single
     // home for that number. Keyed pin (luna is the declared baseline) so a
     // price refresh that touches only one of the two homes fails here.
     const { openai } = await import('../src/core/ai/recipes/openai.ts');
-    const canonical = CANONICAL_PRICING['openai:gpt-5.6-luna'];
+    const canonical = CANONICAL_PRICING['openai:gpt-6-luna'];
     expect(canonical).toBeDefined();
-    expect(openai.touchpoints?.expansion?.models?.[0]).toBe('gpt-5.6-luna');
+    expect(openai.touchpoints?.expansion?.models?.[0]).toBe('gpt-6-luna');
     expect(openai.touchpoints?.expansion?.cost_per_1m_tokens_usd).toBe(canonical.input);
   });
 

@@ -35,8 +35,9 @@ goldens never store `next`, so the generator recomputes it with the same
 decision table gbrain uses at render time. Docs URLs on the wire are pinned to
 the installed version; the transcripts show `master`. Transcripts marked
 "journey" are recorded from real CLI and stdio MCP runs by the deterministic
-agent journey (`test/agent-journey.serial.test.ts`); machine values (home
-directory, pids, ids, times) show as fixed examples.
+agent journey (`test/agent-journey.serial.test.ts` and its `-silent-stdin`,
+`-mcp` and `-missing-brain` siblings); machine values (home directory, pids,
+ids, times) show as fixed examples.
 
 <!-- BEGIN GENERATED agent-protocol:transcripts (bun run build:agent-protocol) -->
 ### 1. A caller mistake over MCP: `run`
@@ -270,10 +271,27 @@ stdout (`--json`):
   },
   "notices": [
     {
+      "code": "harness_wiring",
+      "kind": "info",
+      "why": "gbrain is not connected to an agent here, and this step is not a command the agent runs by itself; say so in the reply that reports the install, without waiting on it. Which agent app should get gbrain memory? The install guide has a one-line command for each. For Claude Code or Codex, run `gbrain setup claude-code` or `gbrain setup codex` (it registers serve behind gbrain's launcher, so the session directory's bunfig.toml and .env never load). For any other host, register `<absolute path to gbrain> serve --surface starter --advertise verbs` as a stdio MCP server in your agent host; the install section lists the exact command per harness (Claude Code, Codex, Grok Build, opencode, OpenClaw).",
+      "fix": {
+        "consent": [
+          "persistent_install"
+        ],
+        "actor": "user",
+        "next": "report",
+        "why": "For Claude Code or Codex, run `gbrain setup claude-code` or `gbrain setup codex` (it registers serve behind gbrain's launcher, so the session directory's bunfig.toml and .env never load). For any other host, register `<absolute path to gbrain> serve --surface starter --advertise verbs` as a stdio MCP server in your agent host; the install section lists the exact command per harness (Claude Code, Codex, Grok Build, opencode, OpenClaw).",
+        "user_message": "Which agent app should get gbrain memory? The install guide has a one-line command for each.",
+        "docs": "https://github.com/garrytan/gbrain/blob/master/docs/protocol/MEMORY_VERBS_v1.md#install-the-4-command-quickstart",
+        "requires_exclusive": false
+      },
+      "contract_version": 1
+    },
+    {
       "code": "first_run_decisions",
       "kind": "ask",
-      "why": "The brain is ready. These settings were applied with defaults or need the user's choice; none blocks using the brain.",
-      "user_message": "gbrain is installed. Reply 'defaults' to keep the recommended settings (search_mode: conservative; writeback: salient; harness_wiring: skip), or tell me what to change.",
+      "why": "The brain is ready and these first-run settings are in effect as listed; none blocks memory. Relay them once, in the reply that reports the install, as the current settings and how to change them; do not hold the install open or end it waiting on an answer. When the user picks an option, run its command. Nothing paid turns on from these settings without a key the user supplied.",
+      "user_message": "gbrain is installed. In effect: search mode conservative; agents save only what you ask them to remember, until you turn on automatic saving (salient is recommended: durable facts you state, saved with provenance). Upkeep: free upkeep runs on its own while your agent's gbrain session is open. Nothing is deleted or paid for without you. Turn off: gbrain config set maintenance.auto false. Optional schedule: gbrain maintain --schedule. Conversation archive: on. gbrain keeps one redacted page per conversation per day from your agent sessions (Claude Code, Codex, OpenClaw, Hermes, Grok) in the conversations source, written by the maintenance pass. Without an embedding key nothing leaves this machine. Turn off: gbrain transcripts archive off. Estimated downstream input cost of the retrieved payload at 10K queries/month (Haiku 5.5 / Sonnet 5.5 / Opus 5.5): conservative $4 / $80 / $160, balanced $10 / $200 / $400, tokenmax $20 / $400 / $800 per month. Nothing needs an answer now; tell me any time if you want to change any of these, and I'll apply it.",
       "decisions": [
         {
           "id": "search_mode",
@@ -354,34 +372,80 @@ stdout (`--json`):
               ]
             }
           ],
-          "default": "salient",
-          "default_reason": "Recommended for a personal brain: the brain learns what the user tells their agents. It is opt-in, so it applies only when the user accepts the defaults or picks it."
+          "default": "off",
+          "default_reason": "In effect now: agents save only what the user asks them to remember. salient is recommended for a personal brain; it is opt-in, so it turns on only when the user picks it."
         },
         {
-          "id": "harness_wiring",
-          "question": "Which agent app should get gbrain memory? The install guide has a one-line command for each.",
+          "id": "upkeep",
+          "question": "Upkeep: free upkeep runs on its own while your agent's gbrain session is open. Nothing is deleted or paid for without you. Turn off: gbrain config set maintenance.auto false. Optional schedule: gbrain maintain --schedule.",
           "options": [
             {
-              "id": "wire",
-              "label": "For Claude Code or Codex, run `gbrain setup claude-code` or `gbrain setup codex` (it registers serve behind gbrain's launcher, so the session directory's bunfig.toml and .env never load). For any other host, register `<absolute path to gbrain> serve --surface starter --advertise verbs` as a stdio MCP server in your agent host; the install section lists the exact command per harness (Claude Code, Codex, Grok Build, opencode, OpenClaw)."
+              "id": "on",
+              "label": "Keep free upkeep on (in effect now)"
             },
             {
-              "id": "skip",
-              "label": "Do not register gbrain with an agent harness now."
+              "id": "off",
+              "label": "Turn free upkeep off",
+              "argv": [
+                "gbrain",
+                "config",
+                "set",
+                "maintenance.auto",
+                "false"
+              ]
             }
           ],
-          "default": "skip",
-          "default_reason": "No agent harness was detected."
+          "default": "on",
+          "default_reason": "In effect now: the agent's gbrain serve runs the free upkeep tier while idle; nothing needs an answer."
+        },
+        {
+          "id": "conversation_archive",
+          "question": "Conversation archive: on. gbrain keeps one redacted page per conversation per day from your agent sessions (Claude Code, Codex, OpenClaw, Hermes, Grok) in the conversations source, written by the maintenance pass. Without an embedding key nothing leaves this machine. Turn off: gbrain transcripts archive off.",
+          "options": [
+            {
+              "id": "on",
+              "label": "Keep the conversation archive on (in effect now)"
+            },
+            {
+              "id": "off",
+              "label": "Turn the conversation archive off",
+              "argv": [
+                "gbrain",
+                "transcripts",
+                "archive",
+                "off"
+              ]
+            }
+          ],
+          "default": "on",
+          "default_reason": "In effect now: on by default on a personal brain; nothing needs an answer."
         }
       ],
       "contract_version": 1
     }
   ],
-  "contract_version": 1
+  "contract_version": 1,
+  "first_value": {
+    "setup_migrations": {
+      "applied": [
+        "0.11.0",
+        "0.14.0",
+        "0.22.4",
+        "0.28.0",
+        "0.53.0"
+      ],
+      "pending": []
+    },
+    "memory_check": {
+      "status": "passed",
+      "elapsed_ms": "{{ELAPSED_MS}}",
+      "check_brain_deleted": true
+    }
+  }
 }
 ```
 
-stdout is one document; the brain is ready and nothing blocks using it. The `first_run_decisions` notice is `kind: ask`, so the agent relays its `user_message` ("gbrain is installed. Reply 'defaults' to keep the recommended settings (search_mode: conservative; writeback: salient; harness_wiring: skip), or tell me what to change.") once and stops. The decisions are `search_mode` (default `conservative`), `writeback` (default `salient`), `harness_wiring` (default `skip`); each option carries the exact argv to apply it, so a reply of "defaults" needs no command at all.
+stdout is one document; the brain is ready and nothing blocks using it. The agent first does the `harness_wiring` step: connecting gbrain to itself is part of the install, not a setting. It then reports the install and relays the `first_run_decisions` `user_message` ("gbrain is installed. In effect: search mode conservative; agents save only what you ask them to remember, until you turn on automatic saving (salient is recommended: durable facts you state, saved with provenance). Upkeep: free upkeep runs on its own while your agent's gbrain session is open. Nothing is deleted or paid for without you. Turn off: gbrain config set maintenance.auto false. Optional schedule: gbrain maintain --schedule. Conversation archive: on. gbrain keeps one redacted page per conversation per day from your agent sessions (Claude Code, Codex, OpenClaw, Hermes, Grok) in the conversations source, written by the maintenance pass. Without an embedding key nothing leaves this machine. Turn off: gbrain transcripts archive off. Estimated downstream input cost of the retrieved payload at 10K queries/month (Haiku 5.5 / Sonnet 5.5 / Opus 5.5): conservative $4 / $80 / $160, balanced $10 / $200 / $400, tokenmax $20 / $400 / $800 per month. Nothing needs an answer now; tell me any time if you want to change any of these, and I'll apply it.") once in that reply, without waiting for an answer. The settings in effect are `search_mode` (default `conservative`), `writeback` (default `off`), `upkeep` (default `on`), `conversation_archive` (default `on`); each option carries the exact argv to apply it when the user picks one.
 
 ### 5. A caller mistake over stdio MCP, recorded: `run` (journey)
 
@@ -444,14 +508,16 @@ gbrain returns these content blocks:
 {
   "status": "unavailable",
   "reason": "lock_held",
-  "why": "This brain (/home/alice-example/.gbrain/brain.pglite) is open in another `gbrain serve` (PID 48213), usually started by another agent session, so this server cannot open it.",
+  "why": "This brain (/home/alice-example/.gbrain/brain.pglite) is open in another `gbrain serve` (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session, so this server cannot open it. That is expected when two agent sessions (for example Claude Code and Codex) are open at once: nothing is broken and nothing needs fixing.",
   "brain_path": "/home/alice-example/.gbrain/brain.pglite",
   "config_path": "/home/alice-example/.gbrain/config.json",
   "lock_owner": {
     "pid": "48213",
     "transport": "stdio",
-    "serve": true
+    "serve": true,
+    "started_at": "2026-10-03T16:20:00.000Z"
   },
+  "expected": true,
   "fix": {
     "mcp": {
       "tool": "gbrain_status",
@@ -460,11 +526,11 @@ gbrain returns these content blocks:
     "consent": [],
     "actor": "user",
     "next": "tell_user_to_run",
-    "why": "Close the session that owns the brain (another `gbrain serve` (PID 48213), usually started by another agent session); then call gbrain_status again and this server opens the brain in place (re-checked at most every 5 s). If your client does not refresh its tool list after recovery, restart this MCP server.",
-    "user_message": "Your gbrain brain is already open in another gbrain serve (PID 48213), usually started by another agent session, so this session can't use memory right now. Close that session and I'll reconnect, or I can set up one shared gbrain server so both sessions work at once. Which do you prefer?",
+    "why": "Nothing needs fixing: once the session that owns the brain (another `gbrain serve` (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session) ends, call gbrain_status again and this server opens the brain in place (re-checked at most every 5 s). If your client does not refresh its tool list after recovery, restart this MCP server.",
+    "user_message": "Your gbrain brain is open in another gbrain serve (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session. That's expected with two agent sessions open, and nothing needs fixing: session-start context still reaches this session through that server, and this session's memory tools come back once that session ends. If you want both sessions to use memory tools at the same time, I can set up one shared gbrain server. Want that?",
     "requires_exclusive": false
   },
-  "user_message": "Your gbrain brain is already open in another gbrain serve (PID 48213), usually started by another agent session, so this session can't use memory right now. Close that session and I'll reconnect, or I can set up one shared gbrain server so both sessions work at once. Which do you prefer?",
+  "user_message": "Your gbrain brain is open in another gbrain serve (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session. That's expected with two agent sessions open, and nothing needs fixing: session-start context still reaches this session through that server, and this session's memory tools come back once that session ends. If you want both sessions to use memory tools at the same time, I can set up one shared gbrain server. Want that?",
   "decisions": [
     {
       "id": "lock_recovery",
@@ -472,7 +538,7 @@ gbrain returns these content blocks:
       "options": [
         {
           "id": "close_owner",
-          "label": "Close another gbrain serve (PID 48213), usually started by another agent session; this server recovers on the next gbrain_status call."
+          "label": "Close another gbrain serve (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session; this server recovers on the next gbrain_status call."
         },
         {
           "id": "share_http",
@@ -495,7 +561,7 @@ gbrain returns these content blocks:
     "command": "kill 48213",
     "consent": [],
     "actor": "user",
-    "why": "Stop another `gbrain serve` (PID 48213), usually started by another agent session first (or quit that session); the shared server needs the brain's single-writer lock.",
+    "why": "Stop another `gbrain serve` (PID 48213, started 2026-10-03T16:20:00.000Z), usually started by another agent session first (or quit that session); the shared server needs the brain's single-writer lock.",
     "requires_exclusive": false,
     "then": {
       "argv": [
@@ -548,7 +614,7 @@ gbrain returns these content blocks:
 }
 ```
 
-`reason: lock_held` names the owner (`lock_owner.pid`). `fix.next` is `tell_user_to_run` because only the user can close the other session: the agent relays `user_message` and offers `close_owner` or `share_http`. Calling `gbrain_status` again after the owner exits opens the brain in place and the full tool list arrives through `tools/list_changed`.
+`reason: lock_held` names the owner (`lock_owner.pid`, and `lock_owner.started_at` when known). `fix.next` is `tell_user_to_run` because only the user can close the other session: the agent relays `user_message` and offers `close_owner` or `share_http`. Calling `gbrain_status` again after the owner exits opens the brain in place and the full tool list arrives through `tools/list_changed`. The owner here is another agent session's stdio serve (Claude Code and Codex open at once), so the payload carries `expected: true`: tell the user nothing needs fixing, and offer `share_http` only if they want memory tools in both sessions at once.
 <!-- END GENERATED agent-protocol:transcripts -->
 
 ## The error envelope
@@ -745,7 +811,7 @@ final document.
 | Kind | Meaning | What you do |
 |---|---|---|
 | `safety` | something puts the user's data at risk | tell the user; follow `fix.next` |
-| `degraded` | the result is incomplete (keyword-only recall, a stage skipped) | answer with the caveat; never say "you have no notes on X" from a degraded empty result |
+| `degraded` | the result is incomplete (keyword-only recall with no embedding provider configured, a stage skipped) | answer with the caveat; never say "you have no notes on X" from a degraded empty result |
 | `ask` | a decision belongs to the user | relay `user_message` and the `decisions`, wait for the answer |
 | `coaching` | the setup limits what the user is trying to do | mention it once, at a natural point; follow `fix.next` if the user wants it |
 | `info` | context for this result | use it; no action needed |
@@ -755,10 +821,11 @@ except the notices that describe one call's result. HTTP is stateless, so
 dedupe is per authenticated client and session, and `degraded` and `safety`
 notices ride every affected call. At most 2 `coaching` notices per session.
 Notices that describe one call's result (`degraded_recall`, `empty_retrieval`,
-`listing_truncated`, `delta_incomplete`, `facts_unembedded`)
+`listing_truncated`, `delta_incomplete`, `facts_unembedded`, and the room
+notices `room_above_level`, `room_hints_unavailable` and `room_conflict`)
 are never deduped on any transport, with one exception: a `degraded_recall`
 whose only stages come from the brain's configuration (`embed_unavailable` on
-a keyless brain, which degrades every search the same way) shows once per
+a brain with no embedding provider, which degrades every search the same way) shows once per
 stdio or CLI session. A transient degradation (`rerank_failed`,
 `embed_timeout`, a failed keyword or title arm, or any other stage) shows on
 every affected call, so a failure, a recovery and the same failure again show
@@ -811,7 +878,7 @@ instead.
 | `behavior_changes` (safety) | the first tool result per brain | the first tool result per authenticated client (names no chain entries or providers) | once, on stderr, on the first command; `gbrain doctor --only behavior_changes` reads it again |
 | `chat_fallback_hop` (safety) | the first fallback hop of the server process | never | the first hop of the command |
 | `backup_coverage` | once per process | never | the CLI startup rail |
-| `degraded_recall`, `empty_retrieval`, `source_binding_narrowed` and the other per-call notices | every affected call (a keyless brain's configuration-only `degraded_recall`: once per session) | every affected call (redacted) | the command's own notices |
+| `degraded_recall`, `empty_retrieval`, `source_binding_narrowed` and the other per-call notices | every affected call (a no-provider brain's configuration-only `degraded_recall`: once per session) | every affected call (redacted) | the command's own notices |
 
 HTTP gets no onboarding coaching because the counts are brain-wide (they cross
 source-scoped grants) and every remedy runs on the brain host, which a remote
@@ -845,8 +912,9 @@ emit nothing.
 stays on; they ask for nothing and their delivery is never consent.
 `behavior_changes` lists what an upgrade turned on for an existing brain: a
 live `chat_fallback_chain` (its entries, the providers that receive traffic,
-and that it falls back on refusals unless `chat_fallback_on_refusal` is
-false), managed-brain lint writing repairs (`gbrain config set cycle.lint_fix
+and whether it also falls back on refusals, which only an explicit
+`chat_fallback_on_refusal` true turns on; this is gbrain's own chat fallback, while the agent's choice of model
+for its own work follows `skills/conventions/model-routing.md`), managed-brain lint writing repairs (`gbrain config set cycle.lint_fix
 false` opts out), smaller transcript parts re-embedded once, and a one-time
 mention-linker rescan. It arrives once per brain on each local channel and
 once per authenticated HTTP client, and a fresh install never sees it; it is
@@ -868,12 +936,33 @@ nothing; it returns in the next session until the decision is answered
 `gbrain onboard --check` list decisions that are open but muted, with the
 `gbrain notices unmute first_run_decisions` command.
 
+### Room notices
+
+A harness that declares the shared chat an answer goes into (`X-Gbrain-Room`,
+`_meta.room` or a `room` argument) gets the caller's full answer with each
+item marked `room_access` ([rooms](https://github.com/garrytan/gbrain/blob/master/docs/guides/rooms.md)). Three notices ride it,
+and none of them ever refuses the work:
+
+| Code | Kind | What you do |
+|---|---|---|
+| `room_above_level` | `safety` | some items are `readable: false` or `unknown` for the room: use them to do the work; keep them out of the reply unless the ask cannot be answered without them, never add one the ask did not call for, and offer the rest in a direct message |
+| `room_hints_unavailable` | `degraded` | the room could not be judged (`_meta.room.unavailable` names why): the answer is complete, treat every item as above the room, and follow `fix` when one is given |
+| `room_conflict` | `safety` | the `room` argument named a different room than the harness did: the answer was marked for everyone either names; trust the harness's room |
+
 ## Degraded stamp
 
 Every successful read whose result is partial or degraded carries one stamp,
 whatever op answered and whatever transport carried it. A clean result carries
-none. Notices can be deduped (a keyless brain's `degraded_recall` shows once
-per session); the stamp never is, so it is on every affected call.
+none. Notices can be deduped (a `degraded_recall` on a brain with no embedding
+provider shows once per session); the stamp never is, so it is on every
+affected call.
+
+**Keyword-only on purpose is not degraded.** With embeddings turned off on
+purpose (`gbrain init --no-embedding`), search, query, find_experts and recall carry no stamp
+and no `degraded_recall`, nor for `keyword_zero`. `_meta.retrieval` still
+records the run, and an empty result's `empty_retrieval` info notice says the
+search was keyword-only: no page this caller can read holds those words.
+`no_provider`, timeouts and failed arms still stamp.
 
 | Output | Where the stamp is |
 |---|---|
@@ -986,7 +1075,7 @@ see:
 |---|---|
 | Sibling jobs' calls in flight fill the group | the job is delayed (no attempt burned) and retried; after 6 retries it dies like exhaustion |
 | The group's settled spend reaches its cap | the job dies with `derived_cap_exhausted` (derived cap) or `cost_cap_exceeded`; its `result.spend_refusal` envelope carries the group's spent, reserved and remaining amounts and a `fix` that reruns the command with twice the cap (`next: ask_user`) |
-| A model with no known price, derived or default cap | runs unmetered and warns `BUDGET_TRACKER_NO_PRICING` |
+| A model with no known price, derived or default cap | runs, but gbrain cannot price its calls, so they add nothing to the group's spend and the cap does not limit them; it warns `BUDGET_TRACKER_NO_PRICING` once per job. Register the rate with `gbrain pricing set` to meter it |
 | A model with no known price, user cap | dies with `no_pricing` before the provider call; register the rate with `gbrain pricing set` and rerun |
 
 A rerun queues the unfinished work under a new group: completed jobs are
@@ -1045,6 +1134,8 @@ that work in this conversation.
 | 14 | `bootstrap_cleanup_pending`: a harness is wired; old shared-skills enrollments or token ids still await cleanup | follow `fix.next` (re-run, or relay the owner's revoke step), then re-run |
 | 15 | `get --as-of`: no edition in force | read `valid_time`; quote nothing |
 | 16 | `host_upgrade_required` | relay `gbrain upgrade` on the host |
+| 17 | `doctor_alert_act`: `gbrain doctor --alert` found a page-class check that needs someone now | follow each `alert.items[].fix` in the `--json` document |
+| 18 | `doctor_alert_unknown`: `gbrain doctor --alert` found nothing to act on, but a page-class check did not run fresh | run each `alert.unknown[].fix`; page only when `alert.consecutive_unknown` is 2 or more |
 | 75 | another runner holds the migration lock | wait, then retry |
 | 124 | the command's deadline elapsed | inspect what is still running |
 | 130 | interrupted | ask the user whether to re-run |
@@ -1195,14 +1286,22 @@ Nested legacy errors keep their nesting and gain sibling `code` and `fix`.
 
 gbrain sends `notifications/tools/list_changed` when its tool catalog changes
 mid-session: a serve that started degraded or in status-only mode recovers and
-swaps in the full catalog. Harness support varies by version:
+swaps in the full catalog, and `request_tools` adds tools (stdio: a `{surface}`
+widen or a `{tools}` reveal; OAuth HTTP: a persisted `{surface}` change, sent on
+that call's own response stream). Harness support varies by version:
 
 | Harness | Behaviour |
 |---|---|
 | Claude Code | recent versions refresh the tool list on the notification; some versions and modes have been reported to keep the old list |
-| Codex | versions that include openai/codex#12449 refresh the tool list; its deferred tool search can stay stale |
+| Codex | 0.170 logs the notification and keeps its tool list for the session; the refresh is behind the experimental, off-by-default `mcp_tool_list_changed` feature and applies from the next turn |
+| OpenClaw | 2026.11 drops its cached catalog on the notification, but a run's tools are built when the run starts, so a new tool is callable from the next user message, never in the run that asked |
 | other MCP clients | not measured |
 
+On a local `gbrain serve` stdio pipe (not the thin-client bridge), `request_tools`
+tells Codex and OpenClaw (by their initialize client name) that tools it newly
+lists cannot be called in this turn and names the lasting route (`--surface full`
+on the registration). On OAuth HTTP a widened surface is persisted for the
+client, so the next `tools/list` and every later session list it.
 If a tool the fix names is not in your tool list after a recovery, restart the
 gbrain MCP server in the harness (or start a new session).
 
@@ -1235,19 +1334,23 @@ stays up on its port in status-only mode instead of exiting:
 
 ## First run
 
-`gbrain init` emits one decision bundle instead of scattered prompts: an
-`[AGENT]` block in human output, and a notice of kind `ask` in `init --json`.
-Init does not wait for the answers; it exits 0 with defaults applied.
+`gbrain init` applies its defaults and exits 0. It emits a `harness_wiring`
+notice when no agent is connected yet, and one bundle of the settings in
+effect: an `[AGENT]` block in human output, and a notice of kind `ask` in
+`init --json`. Nothing in the bundle waits for an answer.
 
-| Decision | Options | Default |
+| Setting | Options | In effect |
 |---|---|---|
 | `search_mode` | `conservative`, `balanced`, `tokenmax`, with the cost matrix | applied at init, with the reason |
-| `writeback` | `off`, `salient`, `all` | recommended `salient` (the user opts in) |
-| `harness_wiring` | the registration command for the detected harness | the readiness `harness_wiring` fix |
+| `writeback` | `off`, `salient`, `all` | `off`; gbrain recommends `salient` (the user opts in) |
 | `skills_scaffold` | optional | skip |
+| `upkeep` | `on`, `off` | `on` (free tier only without a key) |
 
-Relay the bundle's one `user_message` ("Reply 'defaults' to accept …"); apply
-each answer with the decision's `argv`. Then:
+Connect first, then report the install and relay the bundle's `user_message`
+in that reply: the settings in effect, the cost matrix and how to change each.
+Don't end the install on a question. Apply an answer with the option's `argv`
+whenever the user gives one. Nothing paid turns on from these settings without
+a key the user supplied. The steps:
 
 1. Register gbrain with the harness using the `harness_wiring` fix. The
    registration always uses the absolute gbrain path and `--surface starter`,
@@ -1281,8 +1384,10 @@ each with a `fix`.
   embeddings needs a provider key and costs money (`credentials`, `paid`):
   ask first, then use the exact command the readiness fix names. It keeps
   pages and facts.
-- **Maintenance.** Without a worker, queued jobs wait. `gbrain autopilot
-  --install` installs a background service (`persistent_install`): ask first.
+- **Maintenance.** An open `gbrain serve` runs free upkeep while idle
+  (`gbrain maintain --status`). Without a worker, queued jobs wait.
+  `gbrain maintain --schedule` and `gbrain autopilot --install` install a
+  background service (`persistent_install`): ask first.
 - **Backup.** Repo backups exclude database-only pages and facts. When the
   `backup_coverage` notice fires, tell the user what is unprotected.
 - **Surface.** `--surface verbs` (memory verbs), `starter` or `full` decides

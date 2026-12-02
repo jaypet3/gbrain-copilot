@@ -65,6 +65,7 @@ import {
   SINK_DRAIN_TIMEOUT_MS,
 } from './background-work.ts';
 import { POOL_END_TIMEOUT_SECONDS } from './pool-end-timeout.ts';
+import { jsonDocumentDelegated, jsonReaderClosedPipe } from './json-document-delegation.ts';
 import { parseGlobalFlags } from './cli-options.ts';
 import { setInterruptedDocumentWriter, slowReadElapsedMs, withReadMeta } from './read-heartbeat.ts';
 
@@ -724,7 +725,18 @@ export function drainStdoutQueueSync(deadlineMs: number = resolveStdoutDrainDead
  * (EAGAIN mid-payload) or a prior in-flight write defers to the async tail,
  * preserving order.
  */
+let stdoutCapture: ((text: string) => void) | null = null;
+
+/** GST-2476 G2: while set, every fd-1 write this module makes goes to the capture instead (enforced member mode withholds an allowed command's output). */
+export function setStdoutCapture(capture: ((text: string) => void) | null): void {
+  stdoutCapture = capture;
+}
+
 function chainStdoutWrite(data: string | Uint8Array, encoding?: BufferEncoding): Promise<void> {
+  if (stdoutCapture) {
+    stdoutCapture(typeof data === 'string' ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8'));
+    return Promise.resolve();
+  }
   const buf =
     typeof data === 'string'
       ? Buffer.from(data, encoding ?? 'utf8')
@@ -833,11 +845,12 @@ export function noteRenderedErrorCode(code: string): void {
 }
 
 function writeJsonFallbackIfMissing(exitCode: number): void {
-  if (!jsonGuardMode || jsonDocumentWritten) return;
+  if (!jsonGuardMode || jsonDocumentWritten || jsonDocumentDelegated()) return;
   if (exitCode === 0) {
     // Exit 0 with no document is a bug in the command (D5 fails it); log it, never invent a result.
     // An NDJSON stream may legitimately be empty (e.g. `eval export` with no rows).
-    if (jsonGuardMode === 'document') recordJsonDocumentMissing();
+    // #10548: a reader that closed the pipe cut the run off; that is not a command that printed nothing.
+    if (jsonGuardMode === 'document' && !jsonReaderClosedPipe()) recordJsonDocumentMissing();
     return;
   }
   jsonDocumentWritten = true;

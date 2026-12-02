@@ -17,8 +17,7 @@ on:
       - 'package.json'
       - 'admin/bun.lock'
       - 'admin/package.json'
-  schedule:
-    - cron: '30 6 * * 1'  # weekly, Monday 06:30 UTC
+      - 'admin/osv-scanner.toml'
   workflow_dispatch:
 
 permissions:

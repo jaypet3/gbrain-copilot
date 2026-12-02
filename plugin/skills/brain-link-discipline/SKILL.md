@@ -20,7 +20,6 @@ triggers:
   - "link the page in the same message"
 mutating: true
 writes_pages: false
-upstream: brain-link-on-commit@fc834ee + brain-link-report@fc834ee
 # brain_first: exempt — this skill governs outbound-message link formatting
 # and performs no entity/fact lookups. Its only network call is an HTTP
 # existence check against the user's own hosted git remote (link
@@ -117,7 +116,7 @@ https://<host>/<owner>/<repo>/blob/<branch>/<that-exact-path>
    retry once on `commit_lock_busy`; stop and tell the user on
    `integrate_conflict` or `writer_coordinator_required`; never fall back to
    stash, `pull --rebase` or a plain push
-   ([outcomes](https://github.com/garrytan/gbrain/blob/master/docs/guides/shared-checkout-git.md#outcomes)).
+   ([outcomes](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/shared-checkout-git.md#outcomes)).
 4. **In the SAME message that reports the commit, output the link** — as a
    clickable markdown link or bare URL, never a backticked code span.
 
@@ -207,8 +206,7 @@ This skill guarantees:
 - In-page cross-references stay relative, preserving the links/backlinks
   graph.
 - Routing matches the canonical triggers in the frontmatter.
-- Privacy contract preserved: no real names, no fork-specific filesystem
-  path literals, no upstream-fork references.
+- Examples use placeholder names and paths.
 
 ## Output Format
 

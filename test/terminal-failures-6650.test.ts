@@ -38,6 +38,31 @@ const base: TerminalInput = { source_id: 'src', slug: 'notes/a', operation: 'put
   blocked_reason: null, compacted: false };
 
 describe('classifyTerminal', () => {
+  // #7646: a fault no sync and no caller retries must not advertise a retry; a compacted put_page (intent kind gone, so it may be
+  // a reconcile or managed write) gets the inspect, never the resubmit advice.
+  test('safe_actions follow the fix on non-sync faults, and a compacted put_page gets the inspect only', () => {
+    const stalled = { ...base, error_code: 'preparation_stalled' };
+    const live = classifyTerminal(stalled)!;
+    expect(live.safe_actions).toEqual(['retry', 'upgrade']);
+    expect(live.action.why).toContain('resubmit the same put_page with a new request_id');
+    const compacted = classifyTerminal({ ...stalled, compacted: true, intent_kind: null })!;
+    expect(compacted.action.argv).toEqual(['gbrain', 'sources', 'writer', 'status', '--source', 'src', '--json']);
+    expect(compacted.action.why).not.toContain('resubmit');
+    expect(compacted.safe_actions).toEqual(['none']);
+    const facts = classifyTerminal({ ...stalled, operation: 'extract_facts' })!;
+    expect(facts.action.why).toContain('it was not part of a sync');
+    expect(facts.safe_actions).toEqual(['none']);
+    expect(classifyTerminal({ ...stalled, operation: 'submit_job' })!.safe_actions).toEqual(['retry', 'upgrade']);
+  });
+
+  test('a retryable fault on a caller-submitted loop, proposal, trust or relink write keeps its resubmit advice', () => {
+    for (const operation of ['loops_close', 'decide_proposal', 'trust_owner_page', 'trust_release', 'relink_facts']) {
+      const verdict = classifyTerminal({ ...base, error_code: 'preparation_stalled', operation })!;
+      expect(verdict.action.why).toContain(`resubmit the same ${operation} with a new request_id`);
+      expect(verdict.safe_actions).toEqual(['retry', 'upgrade']);
+    }
+  });
+
   test('routes storage_error by origin, and an origin-less compacted one is diagnosis_required', () => {
     expect(classifyTerminal({ ...base, error_code: 'storage_error', error_detail: { origin: 'owner_exception', error_class: 'TypeError' } }))
       .toMatchObject({ category: 'owner_exception', defect: true, needs_human: true });
@@ -94,15 +119,15 @@ describe('classifyTerminal', () => {
 const SOURCE = 'tf-a';
 const OTHER = 'tf-archived';
 async function seed(o: { source?: string; slug: string; operation?: string; state: string; code?: string | null; message?: string | null; detail?: unknown; recovery?: unknown;
-  compacted?: boolean; digest?: string; hoursAgo?: number; build?: string; kind?: string; blocked?: string; intent?: object }): Promise<string> {
+  compacted?: boolean; digest?: string; hoursAgo?: number; build?: string; kind?: string; blocked?: string; intent?: object; worktree?: string }): Promise<string> {
   const requestId = randomUUID();
   await engine.executeRaw(`INSERT INTO persistence_requests(principal_kind,principal_id,request_id,operation,source_id,source_incarnation,slug,digest,authority,intent_bytes,terminal_reservation,
-      state,error_code,error_message,error_detail,recovery,compacted,intent,completed_at,updated_at,admitter_version,blocked_reason)
+      state,error_code,error_message,error_detail,recovery,compacted,intent,completed_at,updated_at,admitter_version,blocked_reason,worktree_id)
     VALUES('local_cli','fixture',$1::uuid,$2,$3,(SELECT incarnation FROM sources WHERE id=$3),$4,$5,'{}'::jsonb,0,0,$6,$7,$8,$9::text::jsonb,$10::text::jsonb,$11,$12::text::jsonb,
-      now()-($13::double precision*interval '1 hour'),now()-($13::double precision*interval '1 hour'),$14,$15)`,
+      now()-($13::double precision*interval '1 hour'),now()-($13::double precision*interval '1 hour'),$14,$15,$16::uuid)`,
   [requestId, o.operation ?? 'put_page', o.source ?? SOURCE, o.slug, o.digest ?? randomUUID(), o.state, o.code ?? null, o.compacted ? null : o.message ?? null,
     o.detail === undefined ? null : JSON.stringify(o.detail), o.recovery === undefined ? null : JSON.stringify(o.recovery), o.compacted === true,
-    o.compacted ? null : JSON.stringify(o.intent ?? (o.kind ? { kind: o.kind } : { content: 'x' })), o.hoursAgo ?? 1, o.build ?? '0.60.216.0', o.blocked ?? null]);
+    o.compacted ? null : JSON.stringify(o.intent ?? (o.kind ? { kind: o.kind } : { content: 'x' })), o.hoursAgo ?? 1, o.build ?? '0.60.216.0', o.blocked ?? null, o.worktree ?? null]);
   return requestId;
 }
 
@@ -470,6 +495,8 @@ for (const kind of testBackends()) describe(`the aggregate, doctor and the drill
       if (rows.status !== 'ok') throw new Error('unknown');
       expect(rows.rows!.length).toBe(g.rows);
       expect(rows.rows!.map(r => r.operation)).toEqual(['put_page']);
+      // #7646: a consumer that re-queries with the group's filter object gets the same rows as its drill-down.
+      expect(g.filter).toMatchObject({ operation: 'put_page' });
     }
   });
 
@@ -518,15 +545,60 @@ for (const kind of testBackends()) describe(`the aggregate, doctor and the drill
     await seed({ slug: 'h6', operation: 'submit_job', state: 'cancelled', code: 'cancelled', detail: knock, build: 'dev-build' });
     await seed({ slug: 'h7', operation: 'submit_job', state: 'failed', code: 'fence_unrenderable', message: 'The adopted fence row does not render its legacy fact.', build: '0.60.217.0' });
     await seed({ slug: 'h8', operation: 'submit_job', state: 'failed', code: 'fence_unrenderable', message: 'The adopted fence row does not render its legacy fact.', build: '0.60.218.0' });
+    await seed({ slug: 'h9', state: 'conflict', code: 'revision_conflict', detail: { origin: 'grandfather_retired' }, compacted: true, build: '0.60.500.0' });
+    await seed({ slug: 'h9b', state: 'conflict', code: 'revision_conflict', kind: 'managed_grandfather', build: '0.60.500.0' });
+    await seed({ slug: 'h9c', state: 'conflict', code: 'revision_conflict', build: '0.60.500.0' });
     const all = Object.values(TERMINAL_HISTORICAL_SQL).map(sql => sql('b')).join(' OR ');
     const rows = await engine.executeRaw<{ slug: string; flag: boolean; state: string; error_code: string; error_message: string | null; error_detail: Record<string, unknown> | null; operation: string;
       compacted: boolean; build: string | null }>(`SELECT b.*, (${all}) AS flag FROM (SELECT r.slug, r.state, r.error_code, r.error_message, r.error_detail, r.operation, r.compacted,
-        r.error_detail->>'origin' AS origin, r.recovery IS NOT NULL AS has_recovery, ${terminalKnockOnSql('r')} AS knock_on,
+        r.error_detail->>'origin' AS origin, r.intent->>'kind' AS intent_kind, r.recovery IS NOT NULL AS has_recovery, ${terminalKnockOnSql('r')} AS knock_on,
         CASE WHEN r.error_detail IS NULL AND r.error_message LIKE 'Publication failed (P0001)%' THEN 'Publication failed (P0001)' END AS routed_message,
         COALESCE(r.error_detail->'attempt'->>'consumer_version', r.admitter_version) AS build FROM persistence_requests r) b ORDER BY b.slug`);
     const ts = rows.map(row => [row.slug, classifyTerminal({ ...base, ...row, recovery: null, blocked_reason: null })!.historical]);
     expect(rows.map(row => [row.slug, row.flag])).toEqual(ts as never);
-    expect(ts).toEqual([['h1', true], ['h2', false], ['h3', true], ['h4', true], ['h5', false], ['h6', false], ['h7', true], ['h8', false]]);
+    expect(ts).toEqual([['h1', true], ['h2', false], ['h3', true], ['h4', true], ['h5', false], ['h6', false], ['h7', true], ['h8', false], ['h9', true], ['h9b', true], ['h9c', false]]);
+  });
+
+  test('GST-3450: a refused sync page import a later committed write of its page settled is history, and leaves the spike', async () => {
+    await engine.setConfig('persistence.terminal_failures.spike_min', '3');
+    const pinned = { slug: '', operation: 'submit_job', state: 'failed', code: 'source_changed', kind: 'managed_sync_import',
+      message: 'Newer working-tree bytes and the current page disagree with this pinned Git import.', detail: { origin: 'pinned_git_worktree_conflict', reason: 'pinned_git_worktree_conflict' }, hoursAgo: 3 };
+    // A managed sync import is bound to the source's worktree; a database-only job (take extraction) is not.
+    const [{ id: worktree }] = await engine.executeRaw<{ id: string }>('INSERT INTO persistence_worktrees DEFAULT VALUES RETURNING id::text AS id');
+    for (let i = 0; i < 4; i++) {
+      await seed({ ...pinned, slug: `sync/p${i}` });
+      // The later sync imported the file's newer bytes: another intent, so another digest.
+      await seed({ slug: `sync/p${i}`, operation: 'submit_job', state: 'committed', kind: 'managed_sync_import', hoursAgo: 2, worktree });
+    }
+    const summary = await readTerminalFailureSummary(engine);
+    if (summary.status !== 'ok') throw new Error('unknown');
+    expect(summary.sources[0]).toMatchObject({ historical_rows: 4, unresolved: { rows: 0 }, new_last_24h: 0 });
+    const check = (await terminalFailuresCheck(engine))!;
+    expect(check.status).toBe('ok');
+    expect(check.details).toMatchObject({ spike: { spiking: false, last_24h: 0 } });
+    const listing = await readTerminalFailures(engine, { sourceId: SOURCE, state: 'all' });
+    if (listing.status !== 'ok') throw new Error('unknown');
+    expect(listing.rows!.filter(r => r.slug?.startsWith('sync/p')).map(r => [r.disposition, r.historical])).toEqual(Array(4).fill(['superseded', true]));
+
+    // No later commit, a later failure of the page, or a refusal whose receipt was compacted: still unresolved, and they still count.
+    await seed({ ...pinned, slug: 'sync/alone' });
+    await seed({ ...pinned, slug: 'sync/again' });
+    await seed({ ...pinned, slug: 'sync/again', hoursAgo: 2 });
+    await seed({ slug: 'sync/compacted', operation: 'submit_job', state: 'failed', code: 'source_changed', compacted: true, detail: { origin: 'pinned_git_worktree_conflict' }, hoursAgo: 3 });
+    await seed({ slug: 'sync/compacted', operation: 'submit_job', state: 'committed', kind: 'managed_sync_import', hoursAgo: 2, worktree });
+    // A later tag or take write on the page publishes none of the file's bytes: the refused import stays unresolved.
+    await seed({ ...pinned, slug: 'sync/tagged' });
+    await seed({ slug: 'sync/tagged', operation: 'add_tag', state: 'committed', hoursAgo: 2 });
+    await seed({ ...pinned, slug: 'sync/takes' });
+    await seed({ slug: 'sync/takes', operation: 'submit_job', state: 'committed', kind: 'managed_maintenance_takes_reextract', hoursAgo: 2 });
+    // A retry of the same intent that has not committed yet keeps the failure out of the pile but in the spike.
+    const retried = randomUUID();
+    await seed({ ...pinned, slug: 'sync/retried', digest: retried });
+    await seed({ slug: 'sync/retried', operation: 'submit_job', state: 'queued', kind: 'managed_sync_import', digest: retried, hoursAgo: 2, worktree });
+    const later = await readTerminalFailureSummary(engine);
+    if (later.status !== 'ok') throw new Error('unknown');
+    expect(later.sources[0]).toMatchObject({ historical_rows: 5, unresolved: { rows: 6 }, new_last_24h: 7 });
+    expect((await terminalFailuresCheck(engine))!.details).toMatchObject({ spike: { spiking: true, last_24h: 7 } });
   });
 
   test('the extracted supersession rule is the one failed-writes applies', async () => {

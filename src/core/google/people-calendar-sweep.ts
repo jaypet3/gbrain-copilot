@@ -2,7 +2,8 @@
  * people-calendar-sweep — the Contacts and Calendar sweeps of the google
  * source kind (peeled from google-source.ts). Cursor discipline per service:
  * the syncToken is committed only after that service's fully-successful
- * sweep; an expired token drops it and re-lists windowed.
+ * sweep; an expired token drops it and re-lists windowed. A full contacts
+ * re-list checkpoints its pageToken page by page and resumes there (#8906).
  *
  * GBRA-130 A-3: each contact (`contact:<resourceName>`) and each event
  * (`event:<calendarId>:<eventId>`) goes through the connector item holds
@@ -22,15 +23,25 @@ import { abortsManagedRun, type ConnectorHoldSession } from '../connectors/conne
 import { classifyConnectorError } from '../connectors/item-holds.ts';
 import { assertConnectorIdentity } from '../connectors/connector-text.ts';
 import { classifyItemFailure } from '../item-failure.ts';
+import { applyContactPage } from '../contact-page-apply.ts';
+import { slugifyPath } from '../sync.ts';
 
 import { CALENDAR_HORIZON_DAYS, CalendarSyncWindow, planCalendarPage, staleCalendarPages } from './calendar-window.ts';
 import { CalendarClient, calendarUnreadableStatus, CONTACT_PERSON_FIELDS, GoogleCursorExpiredError, GoogleSyncTokenRejectedError, PeopleClient } from './google-clients.ts';
 import { calendarRelPath, contactIdSlug, personSlugFromContact, renderCalendarEventPage, renderPersonPage } from './google-render.ts';
 import { contactHoldKey, DEFAULT_CALENDAR_ID, eventHoldKey, type CalendarEventData, type ContactData, type GoogleSourceState } from './types.ts';
-import { deletePageByRelPath, importRendered, type ActivePack, type GoogleSyncDeps, type GoogleSyncSummary } from './sweep-shared.ts';
+import { deletePageByRelPath, importRendered, markPartial, type ActivePack, type GoogleSyncDeps, type GoogleSyncSummary } from './sweep-shared.ts';
+import { identityLinksOn, linkGoogleContacts, unlinkGoogleContactPage } from './contact-identity.ts';
 
 // ── Contacts sweep ───────────────────────────────────────────────────────────
 
+/** #8906: pages of a full re-list one run applies before the rest of the sync gets its turn; the next run resumes after them. */
+export const CONTACT_RELIST_PAGES_PER_RUN = 10;
+
+/**
+ * The contacts sweep, then, when google_contacts.identity_links is on (google/contact-identity.ts), the identity links
+ * of the contact pages it wrote and of those waiting for the owner.
+ */
 export async function sweepContacts(
   deps: GoogleSyncDeps,
   people: PeopleClient,
@@ -39,6 +50,25 @@ export async function sweepContacts(
   summary: GoogleSyncSummary,
   countedSlugs: Set<string>,
   holds?: ConnectorHoldSession,
+  checkpoint: () => Promise<void> = async () => {},
+): Promise<void> {
+  const touched = new Set<string>();
+  await sweepContactList(deps, people, state, activePack, summary, countedSlugs, holds, checkpoint, touched);
+  if (deps.opts.signal?.aborted || !await identityLinksOn(deps.engine)) return;
+  const links = await linkGoogleContacts(deps.engine, deps.sourceId, { apply: true, slugs: touched });
+  if (links.contacts) deps.log(`[google] contacts identity links: ${links.linked} linked, ${links.unlinked} unlinked, ${links.waiting} waiting for the owner (gbrain sync status --source ${deps.sourceId})`);
+}
+
+async function sweepContactList(
+  deps: GoogleSyncDeps,
+  people: PeopleClient,
+  state: GoogleSourceState,
+  activePack: ActivePack,
+  summary: GoogleSyncSummary,
+  countedSlugs: Set<string>,
+  holds: ConnectorHoldSession | undefined,
+  checkpoint: () => Promise<void>,
+  touched: Set<string>,
 ): Promise<void> {
   const signal = deps.opts.signal ? { signal: deps.opts.signal } : {};
   // #6324: a syncToken is only valid with the request parameters that minted
@@ -46,28 +76,79 @@ export async function sweepContacts(
   // recorded) is unusable, so the sweep lists fully once and then records the
   // new token with the mask it was minted under.
   const maskChanged = state.contacts_person_fields !== CONTACT_PERSON_FIELDS;
-  const syncToken = deps.opts.full || maskChanged ? null : state.contacts_sync_token;
-  if (maskChanged && state.contacts_sync_token && !deps.opts.full) deps.log('[google] contacts field mask changed; full re-list');
-  let result;
-  try {
-    result = await people.listConnections({ syncToken, ...signal });
-  } catch (e) {
-    // One bounded recovery: an expired or rejected token drops to a single
-    // full list; a failure of that list propagates and commits nothing.
-    if (!syncToken) throw e;
-    if (e instanceof GoogleCursorExpiredError) deps.log('[google] contacts syncToken expired; full re-list');
-    else if (e instanceof GoogleSyncTokenRejectedError) deps.log('[google] contacts syncToken rejected (HTTP 400); one full re-list');
-    else throw e;
-    state.contacts_sync_token = null;
-    result = await people.listConnections({ syncToken: null, ...signal });
+  // #8906: a full re-list that a deadline or the page budget stopped resumes at its checkpointed page. --full lists
+  // from page 1 to the end in one run, as it did before the checkpoint.
+  const relist = !deps.opts.full && state.contacts_relist?.person_fields === CONTACT_PERSON_FIELDS ? state.contacts_relist : null;
+  const resumeToken = relist?.page_token ?? null;
+  const pageBudget = deps.opts.full ? Infinity : CONTACT_RELIST_PAGES_PER_RUN;
+  if (deps.opts.full) state.contacts_relist = null;
+  const syncToken = deps.opts.full || maskChanged || resumeToken ? null : state.contacts_sync_token;
+  if (maskChanged && state.contacts_sync_token && !deps.opts.full && !resumeToken) deps.log('[google] contacts field mask changed; full re-list');
+  let groupNames: Record<string, string> | null = null;
+  const sweep = () => ({ activePack, summary, countedSlugs, touched, groupNames: groupNames ?? state.contact_groups ?? {} });
+  // A re-list that passed a failing contact not yet held stays blocked until it ends, so its sync token is never saved.
+  let blocked = relist?.blocked === true;
+  // One listed batch through the holds; false when the run was aborted part-way.
+  const apply = async (contacts: ContactData[]): Promise<boolean> => {
+    groupNames ??= contacts.some((c) => !c.deleted && c.groups.length > 0) ? await resolveContactGroups(deps, people, state) : null;
+    const ctx = sweep();
+    for (const c of contacts) {
+      if (deps.opts.signal?.aborted) return false;
+      const item = { key: contactHoldKey(c.resourceName), version: c.etag ?? null, title: c.displayName };
+      if (!await throughHolds(deps, summary, holds, item, () => applyContact(deps, c, ctx))) blocked = true;
+    }
+    return true;
+  };
+  let delta = null;
+  if (syncToken) {
+    try {
+      delta = await people.listConnections({ syncToken, ...signal });
+    } catch (e) {
+      // One bounded recovery: an expired or rejected token drops to a single
+      // full re-list; a failure of that list propagates and commits nothing.
+      if (e instanceof GoogleCursorExpiredError) deps.log('[google] contacts syncToken expired; full re-list');
+      else if (e instanceof GoogleSyncTokenRejectedError) deps.log('[google] contacts syncToken rejected (HTTP 400); one full re-list');
+      else throw e;
+      state.contacts_sync_token = null;
+    }
   }
-  const groupNames = await resolveContactGroups(deps, people, state, result.contacts);
-  const sweep = { activePack, summary, countedSlugs, groupNames };
-  let blocked = false;
-  for (const c of result.contacts) {
-    if (deps.opts.signal?.aborted) return;
-    const item = { key: contactHoldKey(c.resourceName), version: c.etag ?? null, title: c.displayName };
-    if (!await throughHolds(deps, summary, holds, item, () => applyContact(deps, c, sweep))) blocked = true;
+  let nextSyncToken: string | null = null;
+  let listed = false;
+  if (delta) {
+    if (!await apply(delta.contacts)) return;
+    nextSyncToken = delta.nextSyncToken;
+    listed = true;
+  } else {
+    // #8906: a full re-list goes page by page. Once a page has landed the
+    // next page's token is checkpointed, so a run its job deadline stops keeps
+    // every page before it. A saved token Google no longer honors restarts the
+    // list from page 1, once.
+    let pageToken = resumeToken;
+    if (resumeToken) deps.log('[google] contacts full re-list resuming at its checkpointed page');
+    for (let pages = 0; pages < pageBudget && !listed; pages++) {
+      let page;
+      try {
+        page = await people.listConnectionsPage(pageToken, signal);
+      } catch (e) {
+        if (pages > 0 || !resumeToken || !(e instanceof GoogleCursorExpiredError)) throw e;
+        deps.log('[google] contacts re-list page token expired; restarting the full re-list from page 1');
+        state.contacts_relist = null;
+        blocked = false;
+        page = await people.listConnectionsPage(pageToken = null, signal);
+      }
+      if (!await apply(page.contacts)) return;
+      if (!page.nextPageToken) {
+        nextSyncToken = page.nextSyncToken;
+        listed = true;
+        continue;
+      }
+      pageToken = page.nextPageToken;
+      // A managed lease cannot write once aborted.
+      if (deps.opts.signal?.aborted) continue;
+      state.contacts_relist = { page_token: pageToken, person_fields: CONTACT_PERSON_FIELDS, ...(blocked ? { blocked: true } : {}) };
+      await checkpoint();
+    }
+    if (!listed) deps.log(`[google] contacts full re-list paused after ${CONTACT_RELIST_PAGES_PER_RUN} pages; the next sync resumes it`);
   }
   const prefix = contactHoldKey('');
   for (const key of holds?.dueHeldKeys().filter(k => k.startsWith(prefix)) ?? []) {
@@ -76,17 +157,23 @@ export async function sweepContacts(
       const resourceName = key.slice(prefix.length);
       const c = await people.getContact(resourceName, signal)
         ?? { resourceName, displayName: null, emails: [], phones: [], organization: null, title: null, groups: [], deleted: true };
-      await applyContact(deps, c, sweep);
+      await applyContact(deps, c, sweep());
     });
   }
-  if (blocked) return;
+  // A blocked re-list that reached its last page starts over at page 1 next sync, retrying the contact that failed.
+  if (blocked && listed) {
+    state.contacts_relist = null;
+    if (!delta) state.contacts_sync_token = null;
+  }
+  if (blocked || !listed) return;
   // Cursor and the mask it was minted under commit together, only after the
   // whole sweep succeeded. A full list that returned no replacement token
   // leaves no cursor behind (the next sweep lists fully again); a same-mask
   // list without one keeps the token it already had.
-  if (result.nextSyncToken) state.contacts_sync_token = result.nextSyncToken;
+  if (nextSyncToken) state.contacts_sync_token = nextSyncToken;
   else if (maskChanged) state.contacts_sync_token = null;
   state.contacts_person_fields = CONTACT_PERSON_FIELDS;
+  state.contacts_relist = null;
 }
 
 /**
@@ -95,54 +182,45 @@ export async function sweepContacts(
  * and lands, retiring the page it owned at an older path.
  */
 async function applyContact(deps: GoogleSyncDeps, c: ContactData,
-  sweep: { activePack: ActivePack; summary: GoogleSyncSummary; countedSlugs: Set<string>; groupNames: Record<string, string> }): Promise<void> {
+  sweep: { activePack: ActivePack; summary: GoogleSyncSummary; countedSlugs: Set<string>; touched: Set<string>; groupNames: Record<string, string> }): Promise<void> {
   assertConnectorIdentity({ google_contact_id: c.resourceName, emails: c.emails });
   const contactsDir = deps.cfg.contactsDir;
-  // DB lookup by contact id FIRST, in any directory: deletion tombstones
-  // typically carry only resourceName + deleted (no names/emails — slug
-  // derivation yields null), a renamed contact's current name derives a
-  // DIFFERENT slug than the page it owns, and a changed `g_contacts_dir`
-  // (#4845) moves every page. All three need the id-keyed path (mirror of
-  // the calendar sweep's event_id keying).
-  const existingPath = await contactPageRelPathByContactId(deps, c.resourceName);
-  if (c.deleted) {
-    if (existingPath && await contactOwner(deps, existingPath) === c.resourceName) {
-      await deletePageByRelPath(deps, existingPath, sweep.summary);
-    } else {
-      // Page not (yet) in the DB — fall back to slug candidates, guarded
-      // by file ownership. Delete only the page THIS contact owns.
-      for (const slug of [personSlugFromContact(c, false, contactsDir), personSlugFromContact(c, true, contactsDir), contactIdSlug(c.resourceName, contactsDir)]) {
-        if (slug && await contactOwner(deps, `${slug}.md`) === c.resourceName) {
-          await deletePageByRelPath(deps, `${slug}.md`, sweep.summary);
-        }
-      }
-    }
-    return;
-  }
-  const baseSlug = personSlugFromContact(c, false, contactsDir);
-  if (!baseSlug) return;
-  const baseOwner = await contactOwner(deps, `${baseSlug}.md`);
-  const collides = baseOwner !== null && baseOwner !== 'hand-authored' && baseOwner !== c.resourceName;
-  const rendered = renderPersonPage(
-    { ...c, groups: c.groups.map((g) => ({ id: g.id, name: sweep.groupNames[g.id] ?? null })) },
-    collides,
-    contactsDir,
-  );
-  if (!rendered) return;
-  const owner = await contactOwner(deps, rendered.relPath);
-  if (owner === 'hand-authored') {
-    deps.log(`[google] skipping hand-authored ${rendered.relPath}`);
-    return;
-  }
-  // Staged rename: this contact previously rendered elsewhere (a rename, or
-  // a changed contacts directory). The new page lands first, then the page
-  // it owned at the old path is retired, so a sweep that dies in between
-  // leaves the contact with a page rather than none.
-  await importRendered(deps, rendered.relPath, rendered.markdown, sweep.activePack, sweep.summary, sweep.countedSlugs);
-  if (existingPath && existingPath !== rendered.relPath && await contactOwner(deps, existingPath) === c.resourceName) {
-    await deletePageByRelPath(deps, existingPath, sweep.summary);
-  }
-  deps.tick(`contact ${c.resourceName}`);
+  // The id-keyed lookup, ownership, collision and staged-rename rules are shared with the apple-contacts source
+  // (contact-page-apply.ts); the id lookup mirrors the calendar sweep's event_id keying.
+  let existing: string | null = null;
+  await applyContactPage(c.resourceName, !!c.deleted, {
+    existingPath: async () => (existing = await contactPageRelPathByContactId(deps, c.resourceName)),
+    owner: (relPath) => contactOwner(deps, relPath),
+    baseSlug: () => personSlugFromContact(c, false, contactsDir),
+    tombstoneSlugs: () => [personSlugFromContact(c, false, contactsDir), personSlugFromContact(c, true, contactsDir), contactIdSlug(c.resourceName, contactsDir)],
+    render: (collides) => renderPersonPage(
+      { ...c, groups: c.groups.map((g) => ({ id: g.id, name: sweep.groupNames[g.id] ?? null })) },
+      collides,
+      contactsDir,
+    ),
+    write: async (relPath, markdown) => {
+      let landed = await importRendered(deps, relPath, markdown, sweep.activePack, sweep.summary, sweep.countedSlugs);
+      if (landed !== null && existing !== null && landed !== slugifyPath(existing)) landed = await storedSlug(deps, landed);
+      if (landed !== null) sweep.touched.add(landed);
+      return landed;
+    },
+    remove: async (relPath) => {
+      await unlinkGoogleContactPage(deps.engine, deps.sourceId, slugifyPath(relPath));
+      await deletePageByRelPath(deps, relPath, sweep.summary);
+    },
+    skippedHandAuthored: (relPath) => deps.log(`[google] skipping hand-authored ${relPath}`),
+    applied: () => deps.tick(`contact ${c.resourceName}`),
+  });
+}
+
+/**
+ * The slug an import landed, or null. On a managed brain an accepted write can still be pending when the sweep moves
+ * on and be refused at publication (a purge tombstone the session's screen missed), so the stored page is read back,
+ * which waits for this run's own outstanding write, before anything is retired in its favour.
+ */
+async function storedSlug(deps: GoogleSyncDeps, slug: string | null): Promise<string | null> {
+  if (slug === null || !deps.managed) return slug;
+  return await deps.managed.page(slug) ? slug : null;
 }
 
 /**
@@ -198,16 +276,17 @@ async function throughHolds(deps: GoogleSyncDeps, summary: GoogleSyncSummary, ho
     deps.log(`[google] ${JSON.stringify(item.key)} failed (${classified.code}): ${classified.message}; `
       + (classified.class === 'content' ? `counted toward a hold (see: gbrain sources status ${deps.sourceId})` : 'retried on the next sync'));
     if (wasHeld) return true;
-    summary.status = 'partial';
+    markPartial(summary, `${JSON.stringify(item.key)} failed (${classified.code}): ${classified.message}`, true);
     return false;
   }
 }
 
 /**
- * #6324: group names for this sweep's pages. Read the directory only when a
- * listed contact carries a user group; a complete read replaces the cache (a
- * deleted or renamed group is current for every page rendered from now on,
- * an untouched contact's page refreshes when it next changes or on `--full`),
+ * #6324: group names for this sweep's pages. The sweep reads the directory
+ * once, when a listed contact first carries a user group; a complete read
+ * replaces the cache (a deleted or renamed group is current for every page
+ * rendered from now on, an untouched contact's page refreshes when it next
+ * changes or on `--full`),
  * an incomplete read is merged over it and said so, an unreadable directory
  * falls back to the cache. A group no entry names is rendered as its raw id.
  */
@@ -215,10 +294,8 @@ async function resolveContactGroups(
   deps: GoogleSyncDeps,
   people: PeopleClient,
   state: GoogleSourceState,
-  contacts: ContactData[],
 ): Promise<Record<string, string>> {
   const cached = state.contact_groups ?? {};
-  if (!contacts.some((c) => !c.deleted && c.groups.length > 0)) return cached;
   try {
     const { names, complete } = await people.listContactGroups(deps.opts.signal ? { signal: deps.opts.signal } : {});
     if (!complete) deps.log('[google] contact groups directory exceeds the bounded read; groups it did not name keep their ids');
@@ -399,8 +476,10 @@ async function applyEvent(deps: GoogleSyncDeps, ev: CalendarEventData, range: Ca
   const change = planCalendarPage(side, page?.relPath ?? null, await calendarPageRelPathByEventId(deps, ev.id), calendarRelPath(ev));
   if (change.kind === 'remove') await deletePageByRelPath(deps, change.relPath, ctx.summary);
   if (change.kind !== 'write' || !page) return;
-  if (change.removeFirst) await deletePageByRelPath(deps, change.removeFirst, ctx.summary);
-  await importRendered(deps, page.relPath, page.markdown, ctx.activePack, ctx.summary, ctx.countedSlugs);
+  const landed = await importRendered(deps, page.relPath, page.markdown, ctx.activePack, ctx.summary, ctx.countedSlugs);
+  if (change.retireAfter && landed !== null && landed !== slugifyPath(change.retireAfter) && await storedSlug(deps, landed) !== null) {
+    await deletePageByRelPath(deps, change.retireAfter, ctx.summary);
+  }
   deps.tick(`event ${ev.id}`);
 }
 
@@ -424,7 +503,7 @@ async function reconcileCalendarWindow(deps: GoogleSyncDeps, listedIds: Readonly
   const { massReconcileAllowed } = await import('../../commands/sync.ts');
   if (gone.length > 200 && !massReconcileAllowed()) {
     deps.log(`[google] mass-delete guard refused ${gone.length} deletes for source ${deps.sourceId}`);
-    summary.status = 'partial';
+    markPartial(summary, `mass-delete guard refused ${gone.length} calendar deletes`);
     return;
   }
   for (const relPath of gone) await deletePageByRelPath(deps, relPath, summary);

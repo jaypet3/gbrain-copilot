@@ -17,18 +17,22 @@
  * (no global chunk cap: one page with hundreds of matching chunks cannot
  * crowd the others out) and orders pages by (score DESC, page_id ASC), the
  * keyset the cursor resumes from. Scores are float8 so a cursor's score
- * round-trips through JSON exactly.
+ * round-trips through JSON exactly. It pages those (page_id, chunk_id, score)
+ * rows first and only then reads the page and chunk rows it returns (#7082):
+ * the joins are inner primary-key lookups with no filter of their own, so the
+ * rows are the same, and a broad term no longer fetches a chunk row for every
+ * matching page.
  */
 import type { SearchOpts } from '../types.ts';
-import { escapeLikePattern, hasCJK, cjkMatchTerms } from '../cjk.ts';
+import { escapeLikePattern, hasCJK, cjkMatchGroups } from '../cjk.ts';
 import { getFtsLanguage } from '../fts-language.ts';
 import { frontmatterWhereSql } from './frontmatter-where.ts';
 import { resolveBoostMap, resolveHardExcludes } from './source-boost.ts';
 import { buildHardExcludeClause, buildSourceFactorCase, buildVisibilityClause, keywordPhraseFactorSql } from './sql-ranking.ts';
 import { handleMatchSql, slugHandles } from './keyword-handles.ts';
+import { KEYWORD_COUNT_CAP } from './keyword-count-text.ts';
 
-/** Counts stop here; a capped count is reported as "10000+". */
-export const KEYWORD_COUNT_CAP = 10_000;
+export { KEYWORD_COUNT_CAP };
 
 /** Where the keyword-mode page query resumes: after this (score, page_id). */
 export interface KeywordPageAfter { score: number; page_id: number }
@@ -50,13 +54,17 @@ export function buildKeywordMatch(query: string, opts: SearchOpts | undefined, h
   let predicate: string;
   let rank: () => string;
   if (hasCJK(query)) {
-    const terms = cjkMatchTerms(query);
+    const groups = cjkMatchGroups(query);
+    const terms = [...new Set(groups.flat())];
     if (terms.length === 0) return null;
-    const likes = terms.map(term => {
-      params.push(`%${escapeLikePattern(term)}%`);
-      return `cc.chunk_text ${term.toLowerCase() === term.toUpperCase() ? 'LIKE' : 'ILIKE'} $${params.length} ESCAPE '\\'`;
-    });
-    predicate = likes.join(' AND ');
+    // GST-4037: each term binds once however many OR alternatives name it, so a long OR query stays far from the bind limit.
+    const likeParam = new Map<string, number>();
+    const alternatives = groups.map(group => group.map(term => {
+      let n = likeParam.get(term);
+      if (n === undefined) likeParam.set(term, n = params.push(`%${escapeLikePattern(term)}%`));
+      return `cc.chunk_text ${term.toLowerCase() === term.toUpperCase() ? 'LIKE' : 'ILIKE'} $${n} ESCAPE '\\'`;
+    }).join(' AND '));
+    predicate = alternatives.length === 1 ? alternatives[0]! : `(${alternatives.map(alt => `(${alt})`).join(' OR ')})`;
     rank = () => terms.map(term => {
       params.push(term);
       return `((LENGTH(cc.chunk_text) - LENGTH(REPLACE(cc.chunk_text, $${params.length}, ''))) / NULLIF(LENGTH($${params.length}), 0)::real)`;
@@ -144,15 +152,18 @@ function pagesStatement(m: KeywordMatch | null, page: KeywordPageWindow, handles
         ${arms.join('\n        UNION ALL\n        ')}
       ), best AS (
         SELECT DISTINCT ON (page_id) page_id, chunk_id, score FROM matched ORDER BY page_id, score DESC, chunk_id ASC
+      ), kept AS (
+        SELECT b.page_id, b.chunk_id, b.score FROM best b
+        ${after}
+        ORDER BY b.score DESC, b.page_id ASC
+        LIMIT $${params.length - 1} OFFSET $${params.length}
       )
       SELECT p.slug, p.id AS page_id, p.title, p.type, p.source_id, p.effective_date, p.effective_date_source,
         CASE WHEN ${messageId} THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,
         CASE WHEN ${messageId} THEN NULLIF(p.frontmatter->>'subject', '') END AS source_subject,
-        cc.id AS chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source, b.score, false AS stale
-      FROM best b JOIN pages p ON p.id = b.page_id JOIN content_chunks cc ON cc.id = b.chunk_id -- chunk-visibility-ok: best holds only chunks the matched arms passed through keywordFilters (buildVisibilityClause with the chunk alias)
-      ${after}
-      ORDER BY b.score DESC, b.page_id ASC
-      LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        cc.id AS chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source, k.score, false AS stale
+      FROM kept k JOIN pages p ON p.id = k.page_id JOIN content_chunks cc ON cc.id = k.chunk_id -- chunk-visibility-ok: kept holds only chunks the matched arms passed through keywordFilters (buildVisibilityClause with the chunk alias)
+      ORDER BY k.score DESC, k.page_id ASC`,
     params,
   };
 }

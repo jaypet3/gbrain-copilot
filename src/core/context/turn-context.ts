@@ -31,6 +31,7 @@ import type { GBrainConfig } from '../config.ts';
 import { extractCandidatesFromWindow, type WindowTurn } from './entity-salience.ts';
 import {
   renderPointerLine,
+  GET_PAGE_REACH,
   resolveEntitiesToPointers,
   DEFAULT_MAX_POINTERS,
   type ReflexPointer,
@@ -88,7 +89,7 @@ export interface TurnContextFact {
   entity_slug: string | null;
   /** #5888: every entity of a collapsed duplicate group (representative first). */
   entity_slugs?: string[];
-  valid_from?: string;
+  valid_from?: string | null;
   /** Recording time (v0.45.7) — delta's "new since" filter prefers this over valid_from. */
   created_at?: string;
   /** #4206: provenance context (e.g. extract_facts' source_slug). */
@@ -153,6 +154,16 @@ export interface TurnContextResult {
   coreTrust?: { identity: string; unchanged: boolean };
   /** Context-pressure gate (pressure.ts), serve-sourced; an older serve omits it and no notice fires. */
   pressure?: import('./pressure.ts').PressureGate;
+  /** coreOnly requests: nightly learning's count line (learning/push.ts) when the note holds unseen items; an older serve omits it. */
+  learned?: import('./openclaw-core.ts').LearnedLine;
+  /** coreOnly requests: the at_risk block (household/at-risk.ts) when something needs the owner this week; an older serve omits it. */
+  atRisk?: string;
+  /** Onboarding PR 2, session-start requests that declare `sections`: the named sections, fitted and in priority order. */
+  sections?: import('./session-start-sections.ts').SessionStartSection[];
+  /** Onboarding PR 2: whether the first-session section was due for this request, and why not. Absent from older serves. */
+  firstSession?: { due: boolean; reason?: string };
+  /** Onboarding PR 2, bankOnly requests carrying `sectionAck`: what the serve recorded. */
+  sectionAck?: { recorded: 'new' | 'already' | 'refused'; reason?: string };
   /** Reflex pointers that survived suppression + budget. */
   pointers: ReflexPointer[];
   /**
@@ -513,7 +524,7 @@ function render(
   if (!pointers.length && !volunteered.length && !facts.length) return '';
   const lines: string[] = [TURN_CONTEXT_ENVELOPE];
   if (pointers.length) {
-    lines.push('', '## Brain pages mentioned this turn');
+    lines.push('', '## Brain pages mentioned this turn', GET_PAGE_REACH);
     for (const p of pointers) lines.push(renderPointerLine(p));
   }
   if (volunteered.length) {
@@ -636,7 +647,7 @@ async function assemblePack(
     for (const { name, sources: nameSources } of entities) {
       if (deadlineAt !== null && Date.now() >= deadlineAt) return;
       try {
-        const res = await buildEntityCard(engine, nameSources[0]!, name, { remote, eligibility: policy, omitQuarantined: opts.includeQuarantined !== true, sources: nameSources });
+        const res = await buildEntityCard(engine, nameSources[0]!, name, { remote, readerRemote: opts.untrusted === true, eligibility: policy, omitQuarantined: opts.includeQuarantined !== true, sources: nameSources });
         if (res.found && res.card && !acc.cards.some((c) => keyOf(c) === keyOf(res.card!))) {
           // The card's OWN source decides activation: a same-slug page in another source never gates or admits it.
           const ref = { source_id: res.card.entity.source_id, slug: res.card.entity.slug };
@@ -773,7 +784,7 @@ async function assembleDelta(
           overflow: pages.length > DELTA_PAGE_FETCH_LIMIT,
           rows: window.flatMap((p) => {
             const v = verdicts.get(pageKey({ source_id: opts.sourceId, slug: p.slug }));
-            return v && !v.belowFloor ? [{ p, trust: { ...trustFields(v.tier, v.origin), ...(v.unconfirmed ? { unconfirmed: true as const } : {}) } }] : [];
+            return v && !v.belowFloor ? [{ p, trust: { ...trustFields(v.tier, v.origin), ...(v.unconfirmed ? { unconfirmed: true as const } : {}), ...('guest' in v && v.guest ? { origin: 'guest', guest: v.guest } : {}) } }] : [];
           }).map(({ p, trust }) => ({
             slug: p.slug,
             source_id: opts.sourceId,
@@ -798,8 +809,8 @@ async function assembleDelta(
     if (!pastDeadline()) {
       try {
         const after = opts.factsAfter ?? (since ? { at: since, id: null } : null);
-        const visibility = remote ? (['world'] as ('private' | 'world')[]) : undefined;
-        const { resolveExcludePrivatePages } = await import('../search/private-visibility.ts');
+        const { resolveExcludePrivatePages, worldOnlyFacts } = await import('../search/private-visibility.ts');
+        const visibility = worldOnlyFacts(remote) ? (['world'] as ('private' | 'world')[]) : undefined;
         const excludePrivate = await resolveExcludePrivatePages(engine, remote ? undefined : false);
         const rows = await engine.listFactsKeyset(
           opts.sourceId,
@@ -825,7 +836,7 @@ async function assembleDelta(
             notability: r.notability,
             entity_slug: r.entity_slug,
             ...(r.entity_slugs ? { entity_slugs: r.entity_slugs } : {}),
-            valid_from: r.valid_from.toISOString(),
+            valid_from: r.valid_from?.toISOString() ?? null,
             created_at: r.created_at.toISOString(),
             // #4206: provenance context rides delta like the other projections.
             context: r.context ?? null,
@@ -852,7 +863,7 @@ async function assembleDelta(
     for (const name of entities) {
       if (pastDeadline()) return;
       try {
-        const res = await buildEntityCard(engine, opts.sourceId, name, { remote, eligibility: { floor: policy.floor }, omitQuarantined: true });
+        const res = await buildEntityCard(engine, opts.sourceId, name, { remote, readerRemote: opts.untrusted === true, eligibility: { floor: policy.floor }, omitQuarantined: true });
         if (res.found && res.card) {
           for (const t of res.card.open_threads ?? []) {
             if (!since || (t.date && isAfter(t.date, since))) items.push(t);
@@ -924,8 +935,8 @@ export const CHECKPOINT_LINKS_RENDER_CAP = 10;
 // emits, so `text` honors budget_tokens instead of overshooting it.
 // #5575 A6: an item carrying a trust tier renders its compact label (an
 // external item is wrapped inline as data); an unlabeled item renders as before.
-const labelOf = (item: { trust_tier?: TrustTier; origin?: string }): TrustFields =>
-  ({ trust_tier: item.trust_tier ?? 'unknown', origin: item.origin ?? 'legacy' });
+const labelOf = (item: { trust_tier?: TrustTier; origin?: string; guest?: TrustFields['guest'] }): TrustFields =>
+  ({ trust_tier: item.trust_tier ?? 'unknown', origin: item.origin ?? 'legacy', ...(item.guest ? { guest: item.guest } : {}) });
 const labeled = (item: { trust_tier?: TrustTier; origin?: string }, text: string): string =>
   item.trust_tier ? renderTrustedInline(text, labelOf(item)) : text;
 const cardSummary = (c: EntityCard, text: string): string =>
@@ -935,8 +946,14 @@ const cardTitle = (c: EntityCard, untrusted: boolean): string => (untrusted && c
 /** #6723: a card from outside the pack's home source names its source, so a follow-up reads the right page. */
 const sourceNote = (c: EntityCard, home?: string): string =>
   home !== undefined && c.entity.source_id !== undefined && c.entity.source_id !== home ? ` (source ${c.entity.source_id})` : '';
+/** The exact entity and get_page calls for a card, naming its source when it is outside the pack's home. */
+const cardCalls = (c: EntityCard, home?: string): string => {
+  const source = sourceNote(c, home) ? `, source_id: ${JSON.stringify(c.entity.source_id)}` : '';
+  const slug = JSON.stringify(c.entity.slug);
+  return `use entity {name: ${slug}${source}} or get_page {slug: ${slug}${source}} before relying on details`;
+};
 export const renderCardLine = (c: EntityCard, home?: string, untrusted = false): string =>
-  `- **${cardTitle(c, untrusted)}** → \`${c.entity.slug}\`${sourceNote(c, home)}${c.summary ? ` — ${cardSummary(c, c.summary)}` : c.trust_tier ? ` — ${cardSummary(c, '')}` : ''}${c.relationship_note ? ` [${c.relationship_note}]` : ''} (use get_page/entity before relying on details)`;
+  `- **${cardTitle(c, untrusted)}** → \`${c.entity.slug}\`${sourceNote(c, home)}${c.summary ? ` — ${cardSummary(c, c.summary)}` : c.trust_tier ? ` — ${cardSummary(c, '')}` : ''}${c.relationship_note ? ` [${c.relationship_note}]` : ''} (${cardCalls(c, home)})`;
 export const renderThreadLine = (t: EntityOpenThread): string =>
   `- [${t.kind}] ${labeled(t, t.text)}${t.date ? ` (${t.date})` : ''}`;
 /** A quoted fact's fence closes on its own line (GST-687): its label rides the marker line and the slug and confidence follow the fence. */

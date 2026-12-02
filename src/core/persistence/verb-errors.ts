@@ -7,11 +7,13 @@ import { isFrontmatterHoldMessage } from '../markdown.ts';
 import { fenceLocationFromMessage, fenceWhere } from '../fence-repair/refusal.ts';
 import { FACT_WITHDRAWN_SUGGESTION } from '../facts/withdrawal.ts';
 import { CHECKPOINT_MOVED_MESSAGE } from './sync-slug-mode.ts';
-import { PAGE_CHANGED_AFTER_READ_MESSAGE } from '../page-state/types.ts';
+import { PAGE_CHANGED_AFTER_READ_MESSAGE, PAGE_CHANGED_DURING_PREPARATION_MESSAGE } from '../page-state/types.ts';
 import { readFix } from '../ops/op-fix.ts';
-import { ERROR_CATALOGUE } from '../error-catalogue.ts';
+import { readsPageInPieces } from '../page-body/page-shape.ts';
+import { codeEntry, ERROR_CATALOGUE } from '../error-catalogue.ts';
 import { SOURCE_CHECKOUT_MISSING, type CheckoutRefusalOrigin } from './publication-failure.ts';
-import { ownershipRecordNotPrivateError, physicalRootDirectoryChangedError } from './physical-root-record.ts';
+import { ownershipRecordNotPrivateError, physicalRootDirectoryChangedError, PHYSICAL_ROOT_MOVED_MESSAGE } from './physical-root-record.ts';
+import { OWNERSHIP_RESERVATION_MISSING_MESSAGE, ownershipReservationMissingError } from './owner-marker.ts';
 
 /** GST-465: a page write to a source whose canonical checkout is missing on this host. The path is left to the read-only fix, which a remote caller cannot run. */
 export function sourceCheckoutMissingRefusal(sourceId: string, slug: string | null): OperationError {
@@ -35,6 +37,8 @@ export function storedCheckoutRefusal(origin: unknown, sourceId: string, slug: s
     error.docs = 'docs/guides/write-refusals.md#ownership_record_not_private';
     return error;
   }
+  if (origin === ('ownership_reservation_missing' satisfies CheckoutRefusalOrigin)) return Object.assign(ownershipReservationMissingError(sourceId), {
+    suggestion: 'Nothing was written. The brain host\'s owner re-creates the reservation with the self-transfer in fix (without --confirm-relocated-root), then you submit again with a new request_id. Never move, copy or delete the ownership stamp.' });
   if (origin !== ('physical_root_directory_changed' satisfies CheckoutRefusalOrigin)) return undefined;
   const state = { name: 'admin_state', how: `admin_state from gbrain sources writer status ${sourceId} --json on the brain host, read again before each phase` };
   const intent = (phase: string) => ['--self-transfer', '--confirm-relocated-root', '--admin-intent', `writer_transfer_${phase}`, '--expected-state', '<admin_state>'];
@@ -54,9 +58,7 @@ export const FACTS_BATCH_INCOMPLETE_MESSAGE = 'Some extracted facts have not com
 export const FACTS_ENTITY_CHANGED_MESSAGE = 'The fact entity changed after extraction admission.';
 export const FACTS_ENTITY_CHANGED_IN_PREPARATION_MESSAGE = 'The fact entity changed during preparation.';
 export const FACTS_DEDUP_CHANGED_MESSAGE = 'The fact deduplication state changed before publication.';
-/** The coordinator's refusal when the page moved between preparation and publication (coordinator.ts, group-publish.ts), also
- * thrown when a staged large file no longer matches its stage (large-file.ts); fact requests never stage large files. */
-export const PAGE_CHANGED_DURING_PREPARATION_MESSAGE = 'The page changed during preparation.';
+export { PAGE_CHANGED_DURING_PREPARATION_MESSAGE };
 /**
  * #7602: entity request refusals a follow-up batch re-admits at the entity's current revision (facts-maintenance.ts), and
  * that `gbrain repair failed-writes` lists. Stored receipts are matched by this exact text, so never reword these messages.
@@ -143,7 +145,7 @@ export function writeFailureDiagnostic(code: string, message?: string | null): {
     };
     if (message === 'The canonical file was removed outside coordinated publication.') return {
       reason: 'canonical_file_missing', message: 'The canonical file is missing; the database page was not overwritten.',
-      suggestion: 'Review the deletion and recover the intended canonical file or import the intended deletion before retrying. Reconciliation does not restore missing files.',
+      suggestion: 'Review the deletion and recover the intended canonical file or import the intended deletion before retrying. Reconciliation does not restore missing files. To narrow who reads the page without restoring its file, add a page rule: gbrain access rule add --slug <slug> --readers <member> --source <source>.',
     };
     if (message === 'An unindexed file already occupies the canonical page path.') return {
       reason: 'canonical_path_occupied', message: 'An unindexed file already occupies this page path; it was not overwritten.',
@@ -168,6 +170,12 @@ export function writeFailureDiagnostic(code: string, message?: string | null): {
   // #6501: a checkout recreated (or drifted beyond the birth tolerance) at its recorded path; the #5914 relocated-root self-transfer is the exit.
   if (code === 'recovery_required' && message?.startsWith('The checkout directory at the recorded root is not the one this owner stamped')) return { reason: 'physical_root_directory_changed', message,
     suggestion: 'On the brain host, gbrain sources writer status <source> --json shows the filled commands: gbrain sources writer transfer prepare <source> --self-transfer --confirm-relocated-root, then transfer accept <source> --path <root> --expected-epoch <epoch> --manifest <digest from prepare> --self-transfer --confirm-relocated-root (each with its admin intent). Retry the original write with the same request_id afterwards; never remove the ownership markers.' };
+  // #10260: the reservation beside the checkout is gone while its stamp still identifies it; the plain self-transfer re-creates it.
+  if (code === 'recovery_required' && message === OWNERSHIP_RESERVATION_MISSING_MESSAGE) return { reason: 'ownership_reservation_missing', message,
+    suggestion: 'On the brain host, gbrain sources writer status <source> --json shows the filled commands: gbrain sources writer transfer prepare <source> --self-transfer, then transfer accept <source> --path <root> --expected-epoch <epoch> --manifest <digest from prepare> --self-transfer (each with its admin intent, never --confirm-relocated-root). Then submit the original write again with a new request_id; this one stays refused. Never move, copy or delete the ownership stamp.' };
+  // #8625: the source's folder holds the stamp of a checkout moved from its recorded path; the path-free refusal of the automatic claim.
+  if (code === 'recovery_required' && message === PHYSICAL_ROOT_MOVED_MESSAGE) return { reason: 'physical_root_moved', message,
+    suggestion: 'Nothing was written. On the brain host, the owner runs the same gbrain sources add, set-path or writer claim with --dry-run in a terminal: it names the recorded path and the commands that bring the checkout back (a symlink and set-path, or moving the folder back). Moving folders is the user\'s decision; never remove the ownership markers.' };
   if (code === 'owner_unavailable' && message === UNBOUND_PUBLICATION_MESSAGE) return { reason: 'unbound_source', message,
     suggestion: 'Read the page again and submit the write with a new request_id; a bound source publishes it to its canonical file.' };
   if (code === 'owner_unavailable') return { reason: code, message: 'The accepted source owner is unavailable or changed.',
@@ -198,7 +206,9 @@ export function writeFailureDiagnostic(code: string, message?: string | null): {
   if (code === 'source_writeback_required' && message?.startsWith('Canonical preparation would normalize a facts or takes fence (')) return { reason: code, message,
     suggestion: 'A company-brain source never rewrites repository files: fix the named fence in the repository, commit it, and resume the sync.' };
   // Wave B: a page whose body is stored in segments refuses a whole-body write; a deliberate per-page verdict, never a server fault.
-  if (code === 'page_body_segmented') return { reason: code, message: message ?? SEGMENTED_WRITE_MESSAGE, suggestion: SEGMENTED_WRITE_SUGGESTION };
+  if (code === 'page_body_segmented') return { reason: code, message: message ?? SEGMENTED_WRITE_MESSAGE, suggestion: message?.includes('24 MiB') ? SEGMENTED_WRITE_SUGGESTION : SEGMENTED_PATH_SUGGESTION };
+  // #8522: a page whose segment rows readable here do not cover its body refuses every whole-body write the same way; the message names the page.
+  if (code === 'page_body_rows_unreadable') return { reason: code, message: message ?? codeEntry(code)!.summary, suggestion: codeEntry(code)!.suggestion };
   // #5575: a purged claim or page content is refused for good; the owner alone can clear its tombstone.
   if (code === 'purged_content') return { reason: code, message: 'This content was purged from this source and cannot be saved again.',
     suggestion: PURGED_SUGGESTION };
@@ -216,6 +226,9 @@ const SEGMENTED_WRITE_MESSAGE = 'The target page stores its body in segments, an
 const SEGMENTED_WRITE_SUGGESTION = 'The target page stores its body in segments over the 24 MiB limit up to which this write reads the body whole, so retrying refuses the same way. '
   + 'For remember: save the claim without an entity (omit entity, infer_entity: false); it is filed under memory/unattributed, and remembering it with entity once that page accepts fact rows replaces that copy. '
   + "Read the page with get_page body: 'auto' or a window.";
+/** A segmented target refused by a write path that reads the body whole (pageBodySegmentedError), below the ceiling too. */
+const SEGMENTED_PATH_SUGGESTION = 'The target page stores its body in segments, and this write reads the body whole on a path that cannot read a page stored in segments yet, so retrying refuses the same way. '
+  + 'For remember: save the claim without an entity (omit entity, infer_entity: false); it is filed under memory/unattributed, and remembering it with entity once that page accepts fact rows replaces that copy.';
 
 /** What the unattributed retry must keep from the refused call, so the retry is never broader than the original. */
 export interface RememberCarry { visibility: 'world' | 'private'; kind?: string; ttl?: string; valid_from?: string }
@@ -281,16 +294,45 @@ export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
     }
     // Wave B: a segmented target is a caller-class refusal; the frozen wire code is invalid_params and the canonical code says why.
     if (error.canonicalCode === 'page_body_segmented') {
-      const segmented = verbError('invalid_params', error.message, error.suggestion ?? SEGMENTED_WRITE_SUGGESTION);
-      Object.assign(segmented, { canonical: 'page_body_segmented', writeError: 'page_body_segmented', fix: error.fix ?? segmentedRememberFix() });
+      const readStep = readsPageInPieces(error.fix);
+      const segmented = verbError('invalid_params', error.message, !readStep && error.suggestion ? error.suggestion : writeFailureDiagnostic('page_body_segmented', error.message).suggestion);
+      Object.assign(segmented, { canonical: 'page_body_segmented', writeError: 'page_body_segmented', fix: !readStep && error.fix ? error.fix : segmentedRememberFix() });
       throw segmented;
     }
     // GST-1387: a refresh fence is a retryable wait, not an outage: the frozen code stays unavailable, and the canonical code,
     // its retry_after_ms detail and its wait fix ride along so the caller retries the same request_id.
     if (error.code === 'worktree_refreshing') {
       const fenced = verbError('unavailable', error.message, error.suggestion ?? 'Retry the same request_id after retry_after_ms.', error.detail);
-      Object.assign(fenced, { canonical: 'worktree_refreshing', docs: error.docs, fix: error.fix, retryable: true });
+      Object.assign(fenced, { canonical: 'worktree_refreshing', docs: error.docs, fix: error.fix, retryable: true, requestId: error.requestId });
       throw markNotAdmitted(fenced);
+    }
+    // GST-2492: a strict source that has no file to hold the fact (an exact page rule on a page-less entity) or cannot read
+    // its access state refuses before admission; the frozen code stays and the canonical code, reason and fix ride along.
+    if (error.code === 'git_home_required' || error.code === 'access_policy_pending') {
+      const strict = verbError(error.code === 'git_home_required' ? 'invalid_params' : 'unavailable', error.message, error.suggestion ?? 'Inspect writer status before retrying.');
+      Object.assign(strict, { canonical: error.code, reason: error.reason, why: error.why, docs: error.docs, fix: error.fix });
+      throw strict;
+    }
+    // GBRA-504: a guest-source refusal keeps its frozen code (scope_denied for a non-writer, invalid_params for a writer's
+    // change); the canonical code and docs ride along.
+    if (error.code === 'source_writer_restricted' || error.code === 'guest_page_immutable') {
+      const guest = verbError(error.code === 'source_writer_restricted' ? 'scope_denied' : 'invalid_params', error.message, error.suggestion ?? 'Do not retry.');
+      Object.assign(guest, { canonical: error.code, docs: error.docs });
+      throw guest;
+    }
+    // secrets.on_write: a refused secret keeps the frozen invalid_params; the canonical code, docs and why ride along.
+    if (error.code === 'secret_in_write') {
+      const secret = verbError('invalid_params', error.message, error.suggestion ?? 'Remove the secret and send the write again with a new request_id.');
+      Object.assign(secret, { canonical: 'secret_in_write', docs: error.docs, why: error.why, detail: error.detail });
+      throw secret;
+    }
+    // GBRA-585: an entity page this connection cannot read or write keeps the frozen code; page_not_found is the canonical
+    // code (a caller refusal, not an outage, so no doctor step), and the next step is the save this connection can make.
+    if (error.code === 'page_not_found') {
+      const hidden = verbError('unavailable', error.message, 'The entity page is not readable or writable by this connection: it may not exist for it, or another member may keep that slug. '
+        + 'Nothing was saved. Do not retry with share: true or as a create; remember the fact without share to keep it on your own member page, or ask the user who can read that page.');
+      Object.assign(hidden, { canonical: 'page_not_found', writeError: 'page_not_found' });
+      throw hidden;
     }
     const code = ['permission_denied','scope_denied','source_changed','writer_registration_required'].includes(error.code)
       ? 'scope_denied' : ['revision_required','revision_conflict','idempotency_conflict','invalid_params','page_identity_changed'].includes(error.code)
@@ -302,7 +344,8 @@ export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
     // GST-1113: a refusal's reason (scope_page_not_shared, source_not_attested) rides along additively; the frozen code stays.
     if (error.reason && !frozen.reason) frozen.reason = error.reason;
     // #6608: an unbound-source refusal keeps its detail, docs and ask-the-user fix additively; the frozen code stays.
-    if (error.detail === 'unbound_source') Object.assign(frozen, { detail: error.detail, docs: error.docs, fix: error.fix, retryable: error.retryable });
+    // #10067: so does its read-only-mirror form.
+    if (error.detail === 'unbound_source' || error.detail === 'read_only_mirror') Object.assign(frozen, { detail: error.detail, docs: error.docs, fix: error.fix, retryable: error.retryable });
     // GBRA-200: a write-grant refusal keeps the caller's writable sources and its retry fix additively.
     if (error.writableSourceIds) Object.assign(frozen, { writableSourceIds: error.writableSourceIds, fix: error.fix });
     if (isWriteErrorCode(error.code)) frozen.writeError=error.code;
@@ -319,7 +362,13 @@ export function frozenVerbWriteError(receipt: WriteReceipt, reason?: WriteErrorC
   const code = ['source_changed','permission_denied','scope_denied','writer_registration_required'].includes(writeError) ? 'scope_denied'
     : ['revision_required', 'revision_conflict', 'idempotency_conflict','invalid_params','page_identity_changed','purged_content','page_body_segmented'].includes(writeError) || writeError.startsWith('core_')
       ? 'invalid_params' : 'unavailable';
-  const diagnostic = writeFailureDiagnostic(writeError, message);
+  const failure = writeFailureDiagnostic(writeError, message);
+  // GST-2517: a door commit that landed before the row put the write in Git, so "nothing was saved" would be false.
+  const landed = receipt.outcome?.persistence as { landed_before_row?: unknown; git_commit?: unknown } | undefined;
+  const diagnostic = !pending && landed?.landed_before_row === true && typeof landed.git_commit === 'string' ? { ...failure,
+    message: `The write did not finish: it ended with ${failure.reason} after Git commit ${landed.git_commit.slice(0, 12)} took its file change, and the database has not recorded it.`,
+    suggestion: 'Git holds the change, and the next sync of the source imports it. Read the target before writing again: an append submitted again with a new request_id '
+      + `adds its text twice, while a forget submitted again records its withdrawal without a second commit. ${failure.suggestion}` } : failure;
   const suggestion = pending
     ? pendingWriteHint(receipt)
     : receipt.state === 'cancelled'
@@ -331,6 +380,7 @@ export function frozenVerbWriteError(receipt: WriteReceipt, reason?: WriteErrorC
   if (!pending) error.detail = diagnostic.reason;
   if (writeError === 'purged_content') error.canonical = 'purged_content';
   if (writeError === 'page_body_segmented') Object.assign(error, { canonical: 'page_body_segmented', fix: segmentedRememberFix() });
+  if (writeError === 'page_body_rows_unreadable') error.canonical = 'page_body_rows_unreadable';
   error.writeError = writeError;
   error.writeRequest = receipt;
   return error;

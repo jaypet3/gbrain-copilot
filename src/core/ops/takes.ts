@@ -1,3 +1,5 @@
+import { alsoPrefixes } from './slug-params.ts';
+import { normalizeSlug } from '../utils.ts';
 import { submitPageMutation } from '../persistence/page-mutations.ts';
 import { recordFunnelEvent } from '../funnel.ts';
 import { MERGE_PRECONDITION_PARAMS, WRITE_REQUEST_PARAM } from '../persistence/params.ts';
@@ -23,7 +25,8 @@ import {
 } from './context.ts';
 import { embedQueryWithPrefix } from '../search/query-prefix.ts';
 import { ALL_SOURCES } from '../source-id.ts';
-import { privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { ownerOnlyTakeAllowedSql, privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { keepRoomEvidence } from '../access/room.ts';
 
 /** Result pages whose takes D2 checks: the page a get_page read returned, or the first distinct pages of a search/query. */
 const HIDDEN_TAKES_PAGE_CAP = 3;
@@ -73,7 +76,7 @@ function quoteTakes<T extends { claim: string; page_slug: string; trust_tier: st
 /** #8377: a claim or source an agent copied out of a quoted takes read is written without the fence. */
 function unquotedTakeParams(ctx: OperationContext, p: Record<string, unknown>): Record<string, unknown> {
   if (ctx.remote === false) return p;
-  const slug = String(p.slug).toLowerCase();
+  const slug = normalizeSlug(String(p.slug));
   const unquote = (key: string) => typeof p[key] === 'string' ? { [key]: unquoteTranscriptText(p[key] as string, slug) } : {};
   return { ...p, ...unquote('claim'), ...unquote('source') };
 }
@@ -188,6 +191,7 @@ const takes_scorecard: Operation = {
         ...await readPolicyOpts(ctx),
         holder: p.holder as string | undefined,
         domainPrefix: p.domain_prefix as string | undefined,
+        ...(typeof p.domain_prefix === 'string' ? alsoPrefixes('domainPrefixAlso', p.domain_prefix) : {}),
         since: p.since as string | undefined,
         until: p.until as string | undefined,
       },
@@ -201,17 +205,22 @@ const takes_scorecard: Operation = {
     // domain params (coarse by design; documented).
     const base = { ...card, mcp_resolved: await countMcpResolved(ctx) };
     if (!grouped) return base;
-    const { readForecastJournal, scorecardGroups } = await import('../forecast-journal.ts');
+    const { readScorecardGroups } = await import('../forecast-journal.ts');
     const scope = sourceScopeOpts(ctx);
     const query = {
       ...(scope.sourceIds?.length ? { sourceIds: scope.sourceIds } : scope.sourceId ? { sourceId: scope.sourceId } : {}),
       ...(p.holder ? { holder: p.holder as string } : {}), ...(p.domain_prefix ? { about: p.domain_prefix as string } : {}),
       ...(p.since ? { since: p.since as string } : {}), ...(p.until ? { until: p.until as string } : {}),
     };
+    const { groups, totals } = await readScorecardGroups(ctx.engine, {
+      ...query,
+      groupBy: p.group_by as 'holder' | 'source',
+      ...(p.min_n !== undefined ? { minN: p.min_n as number } : {}),
+    });
     return {
       ...base,
-      groups: await scorecardGroups(ctx.engine, { ...query, groupBy: p.group_by as 'holder' | 'source', ...(p.min_n !== undefined ? { minN: p.min_n as number } : {}) }),
-      journal: (await readForecastJournal(ctx.engine, { ...query, limit: 0 })).totals,
+      groups,
+      journal: totals,
     };
   },
   cliHints: { name: 'takes-scorecard' },
@@ -257,7 +266,7 @@ const takes_calibration: Operation = {
 async function countMcpResolved(ctx: OperationContext): Promise<number> {
   const scope = await readPolicyOpts(ctx);
   const where: string[] = [`t.resolved_at IS NOT NULL`, `t.resolved_by LIKE 'mcp:%'`];
-  if (scope.excludePrivate) where.push(privatePagesFilterForCaller('p'));
+  if (scope.excludePrivate) where.push(`${privatePagesFilterForCaller('p')}${ownerOnlyTakeAllowedSql('t')}`);
   const params: unknown[] = [];
   if (scope.sourceIds && scope.sourceIds.length > 0) {
     params.push(scope.sourceIds);
@@ -296,6 +305,25 @@ function thinkModelError(ctx: OperationContext, e: unknown): unknown {
     `Nothing was synthesized. Omit ${name} to use the configured think model (models.think, then models.default), or pass a model id this brain can reach.`);
 }
 
+export const THINK_REMOTE_MODELS_KEY = 'think.remote_models';
+
+/**
+ * GBRA-437: a remote caller's think model. The host's own think model and any model the host
+ * lists in think.remote_models run; anything else runs the host model and reports why.
+ */
+async function remoteThinkModel(engine: OperationContext['engine'], requested: string | undefined): Promise<{ model?: string; ignored?: 'not_allowed' | 'unusable' }> {
+  if (!requested) return {};
+  const [{ resolveModel }, { normalizeModelId }, { probeChatModel, isAvailable }] = await Promise.all([
+    import('../model-config.ts'), import('../model-id.ts'), import('../ai/gateway.ts'),
+  ]);
+  const resolve = async (cliFlag?: string) => normalizeModelId(await resolveModel(engine, { cliFlag, configKey: 'models.think', tier: 'deep', fallback: 'opus' }));
+  const [wanted, host, listed] = await Promise.all([resolve(requested), resolve(), engine.getConfig(THINK_REMOTE_MODELS_KEY)]);
+  if (wanted === host) return {};
+  const allowed = await Promise.all((listed ?? '').split(',').map(m => m.trim()).filter(Boolean).map(m => resolve(m)));
+  if (!allowed.includes(wanted)) return { ignored: 'not_allowed' };
+  return probeChatModel(wanted).ok && isAvailable('chat', wanted) ? { model: wanted } : { ignored: 'unusable' };
+}
+
 const think: Operation = {
   name: 'think',
   idempotent: false,
@@ -308,7 +336,7 @@ const think: Operation = {
     rounds: { type: 'number', description: 'Multi-pass: 1 (default). Round-loop scaffolding is in place; gap-driven retrieval ships in v0.29.' },
     save: { type: 'boolean', description: 'Persist a synthesis page (local-CLI only; ignored for MCP)' },
     take: { type: 'boolean', description: 'Append a take row to the anchor page (requires anchor)' },
-    model: { type: 'string', description: 'Model override (alias or full id). Falls through models.think → models.default → GBRAIN_MODEL → opus.' },
+    model: { type: 'string', description: 'Model override (alias or full id). Falls through models.think → models.default → GBRAIN_MODEL → opus. Remote callers get the host think model unless the host lists this one in think.remote_models.' },
     since: { type: 'string', description: 'Start of temporal window (YYYY-MM-DD or YYYY-MM). Omit both bounds and a question naming one explicit date (2026-09-15, 2026-09, September 2026) is bounded to it; the result says window_source.' },
     until: { type: 'string', description: 'End of temporal window' },
     reference_date: { type: 'string', description: 'YYYY-MM-DD the question\'s relative time words resolve against (default: today in brain.timezone).' },
@@ -327,21 +355,21 @@ const think: Operation = {
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
     const thinkScope = thinkSourceScopeOpts(ctx);
+    const requestedModel = p.model ? String(p.model) : undefined;
+    const thinkModel = remote ? await remoteThinkModel(ctx.engine, requestedModel) : { model: requestedModel };
     const { runThink, persistSynthesis } = await import('../think/index.ts');
     const result = await runThink(ctx.engine, {
       question: String(p.question),
       // #3734: MCP think must populate the question vector for takes retrieval.
       embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
       anchor: p.anchor ? String(p.anchor) : undefined,
-      rounds: typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
+      rounds: remote ? 1 : typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
       save: safeSave,
       take: safeTake,
-      model: p.model ? String(p.model) : undefined,
-      // #1698 (C3): a remote caller that explicitly supplies a model gets the same
-      // hard-error-on-unresolvable behavior as the CLI (loud op error envelope),
-      // instead of silently degrading to a no-LLM stub answer. No model param →
-      // false → configured/default model keeps its graceful path.
-      modelExplicit: !!p.model,
+      model: thinkModel.model,
+      // #1698: the local CLI hard-errors on an unusable explicit model. A remote
+      // model is already resolved against the host's allow-list above, so it never errors.
+      modelExplicit: !remote && !!requestedModel,
       since: p.since ? String(p.since) : undefined,
       until: p.until ? String(p.until) : undefined,
       ...(typeof p.reference_date === 'string' ? { referenceDate: p.reference_date } : {}),
@@ -366,15 +394,23 @@ const think: Operation = {
     // Persist if --save was passed locally
     let savedSlug: string | undefined;
     let evidenceInserted = 0;
+    // GST-3612: a managed save or take accepted but still publishing keeps the answer; the warning names its receipt.
+    const { acceptedPendingReceipt } = await import('../persistence/accepted-pending.ts');
+    const pendingWarning = (code: string) => (e: unknown): null => {
+      const receipt = acceptedPendingReceipt(e);
+      if (!receipt) throw e;
+      result.warnings.push(`${code}: ${receipt.request_id}`);
+      return null;
+    };
     if (safeSave) {
       const persisted = await persistSynthesis(ctx.engine, result, {
         // '__all__' is a read scope, not a write destination: an unscoped save keeps the default source.
         sourceId: ctx.sourceId === ALL_SOURCES ? undefined : ctx.sourceId,
         ...(thinkScope.allowedSources ? { allowedSources: thinkScope.allowedSources } : {}),
-      });
-      savedSlug = persisted.slug;
-      evidenceInserted = persisted.evidenceInserted;
-      for (const w of persisted.warnings) result.warnings.push(w);
+      }).catch(pendingWarning('SAVE_PENDING'));
+      savedSlug = persisted?.slug;
+      evidenceInserted = persisted?.evidenceInserted ?? 0;
+      for (const w of persisted?.warnings ?? []) result.warnings.push(w);
     }
 
     // #2556: `take` was gated (safeTake) but never EXECUTED — runThink ignores
@@ -389,23 +425,29 @@ const think: Operation = {
         const { persistTakeFromSynthesis } = await import('../think/persist-take.ts');
         const persisted = await persistTakeFromSynthesis(ctx.engine, result, {
           anchor: String(p.anchor),
-          sourceId: ctx.sourceId,
+          sourceId: ctx.sourceId === ALL_SOURCES ? undefined : ctx.sourceId,
           lockTimeoutMs: 2000,
-        });
-        takeRow = persisted.take_row;
-        for (const w of persisted.warnings) result.warnings.push(w);
+        }).catch(pendingWarning('TAKE_PENDING'));
+        takeRow = persisted?.take_row ?? null;
+        for (const w of persisted?.warnings ?? []) result.warnings.push(w);
       }
     }
 
     // F8: the explanations the CLI formatter prints, as model-visible notices.
-    const { keylessThinkNotice, thinkNotSavedNotice } = await import('../interop-notices.ts');
+    const { keylessThinkNotice, thinkNotSavedNotice, modelOverrideIgnoredNotice } = await import('../interop-notices.ts');
     if (result.synthesis_status === 'no_llm') ctx.emitNotice?.(keylessThinkNotice());
+    if (thinkModel.ignored && result.synthesis_status !== 'no_llm') {
+      result.warnings.push(`MODEL_OVERRIDE_IGNORED:${thinkModel.ignored}`);
+      ctx.emitNotice?.(modelOverrideIgnoredNotice(thinkModel.ignored));
+    }
     if (remote && (Boolean(p.save) || Boolean(p.take))) ctx.emitNotice?.(thinkNotSavedNotice());
     const { recordThinkAnswer, feedbackMetaFields } = await import('../feedback/record.ts');
     const feedbackMeta = feedbackMetaFields(await recordThinkAnswer(ctx, 'think', result));
-    delete result.feedback_evidence; delete result.taint_refs;
+    const evidence = result.taint_refs && [...result.taint_refs, ...(result.room_extra ?? [])];
+    delete result.feedback_evidence; delete result.taint_refs; delete result.room_extra;
     const { persist: _persist, persist_base: _persistBase, ...visible } = result;
-    return {
+    // GBRA-498: a think answer going into a room is marked at the strictest class of everything it was built from.
+    return keepRoomEvidence({
       ...visible,
       ...feedbackMeta,
       // #1698 (#10): the persist-skip signal returns slug '' — map it (and any
@@ -414,7 +456,7 @@ const think: Operation = {
       evidence_inserted: evidenceInserted,
       take_row: takeRow,
       remote_persisted_blocked: remote && (Boolean(p.save) || Boolean(p.take)),
-    };
+    }, evidence);
   },
   // hidden: 'think' is in CLI_ONLY (src/cli.ts) — the richer runThinkCli
   // handler owns the CLI surface; a non-hidden hint here is dead (CLI_ONLY

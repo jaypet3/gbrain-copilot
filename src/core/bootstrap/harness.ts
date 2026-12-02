@@ -74,7 +74,7 @@ import {
   redactToken,
   validateToken,
 } from '../mcp-registration.ts';
-import { carryLegacyGrant, mintLegacyToken, readActiveTokenPermissions, revokeLegacyTokenById, type MintedLegacyToken } from '../token-mint.ts';
+import { carryLegacyGrant, mintLegacyToken, readActiveTokenPermissions, readActiveTokenPrivatePages, revokeLegacyTokenById, uncarriedPrivatePagesNote, type MintedLegacyToken } from '../token-mint.ts';
 import { generateToken } from '../utils.ts';
 import { readCredentials, writeCredentials, type HarnessCredentials } from '../harness/credentials.ts';
 import { installSharedSkillsConnection, type SharedSkillsConnectionOptions } from '../harness/shared-skills.ts';
@@ -254,6 +254,9 @@ export function parseHarnessArgs(rest: string[]): HarnessFlags {
   out.tokenName = value('--token-name') ?? out.tokenName;
   const token = value('--token');
   if (token !== undefined) out.token = token;
+  const tokenFile = value('--token-file'); // keeps a key (setup's team lane: the owner's) off the process list
+  if (tokenFile !== undefined && token !== undefined) { out.error = 'pass --token or --token-file, not both'; return out; }
+  if (tokenFile !== undefined) try { out.token = readFileSync(tokenFile, 'utf8').trim(); } catch (e) { out.error = `--token-file ${tokenFile} cannot be read (${(e as Error).message})`; return out; }
   const name = value('--name');
   if (name !== undefined) {
     if (!isValidName(name)) {
@@ -492,19 +495,20 @@ export async function mintHarnessToken(opts: Parameters<NonNullable<HarnessDeps[
       }
     }
     const prior = opts.carry && await readActiveTokenPermissions(engine, opts.carry.fromId);
+    const uncarried = opts.carry && prior !== undefined && await readActiveTokenPrivatePages(engine, opts.carry.fromId) === 'granted_sources' ? { uncarriedPrivatePages: 'granted_sources' as const } : {};
     if (prior !== undefined && opts.carry && opts.allowedOperations) {
       const carried = carryLegacyGrant(prior, { ...opts.carry, allowedOperations: opts.allowedOperations,
         ...(sourceGrant && sourceGrant.length > 0 ? { sourceGrant } : {}) });
       const minted = await mintLegacyToken(engine, { name: opts.name, scopes: opts.scopes, ...carried });
-      return { ...minted, withheldOperations: carried.withheldOperations };
+      return { ...minted, withheldOperations: carried.withheldOperations, ...uncarried };
     }
-    return await mintLegacyToken(engine, {
+    return { ...await mintLegacyToken(engine, {
       name: opts.name,
       takesHolders: ['world'],
       scopes: opts.scopes,
       ...(opts.allowedOperations !== undefined ? { allowedOperations: opts.allowedOperations } : {}),
       ...(sourceGrant && sourceGrant.length > 0 ? { sourceGrant } : {}),
-    });
+    }), ...uncarried };
   } finally {
     await engine.disconnect();
   }
@@ -838,8 +842,8 @@ function withheldOperationsNote(name: string, count: number): string {
 }
 
 async function harnessOperationSnapshot(follow: boolean): Promise<string[]> {
-  const { operations } = await import('../operations.ts');
-  return operations.filter(op => !op.localOnly && (op.scope === 'read' || op.scope === 'write') &&
+  const [{ operations }, { addedOnlyByName }] = await Promise.all([import('../operations.ts'), import('../ops/execution-prerequisites.ts')]);
+  return operations.filter(op => !op.localOnly && (op.scope === 'read' || op.scope === 'write') && !addedOnlyByName(op.name) &&
     (op.requiredScopes ?? []).every(scope => follow && scope === 'skills_member_self')).map(op => op.name).sort();
 }
 
@@ -1295,6 +1299,7 @@ export async function applyHarness(flags: HarnessFlags, rawDeps: HarnessDeps): P
       }
       tokens.set(host, minted.token);
       if (minted.withheldOperations?.length) d.log(withheldOperationsNote(minted.name, minted.withheldOperations.length));
+      if (minted.uncarriedPrivatePages) d.log(uncarriedPrivatePagesNote(minted.name, minted.uncarriedPrivatePages));
       receipt.harness_tokens![host] = { id: minted.id, name: minted.name, minted: true };
       if (host === hosts[0]) {
         receipt.token.id = minted.id;

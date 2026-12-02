@@ -34,9 +34,18 @@ gbrain ships as a native Claude Code plugin — MCP server + the curated
 brain-first skill set:
 
 ```
-/plugin marketplace add garrytan/gbrain
+/plugin marketplace add garrytan/gbrain@codex-plugin   # slim dist branch
 /plugin install gbrain@gbrain
 ```
+
+The `@codex-plugin` ref is the plugin tree each release publishes (the same
+branch the [Codex plugin](CODEX.md#install-as-a-codex-plugin-recommended)
+uses, force-advanced each release): the plugin manifests, launcher, skills and
+persona variants, without the development repo. It needs Claude Code 2.1.71 or
+newer, the first release that reads `owner/repo@ref`. The bare
+`garrytan/gbrain` form downloads the whole development repo and tracks master;
+use it only for from-source installs. Refresh with
+`/plugin marketplace update gbrain`.
 
 Two **persona variants** ship from the same marketplace — curated subsets
 for sessions that don't want all 67 skills in the native manifest:
@@ -54,7 +63,7 @@ per skill). Alternative without a marketplace round-trip:
 into your user-scope skills dir with a local-edit-respecting update lens
 (see docs/guides/skillpacks-as-scaffolding.md).
 
-(CLI form: `claude plugin marketplace add garrytan/gbrain` +
+(CLI form: `claude plugin marketplace add garrytan/gbrain@codex-plugin` +
 `claude plugin install gbrain@gbrain`.) Prerequisites and behavior match the
 [Codex plugin](CODEX.md#install-as-a-codex-plugin-recommended): the gbrain CLI
 installed (`bun install -g github:jaypetez/gbrain-copilot#main`), a brain
@@ -108,8 +117,8 @@ tunnel, no token needed. Works with both PGLite and Supabase engines.
 `--surface starter` lists the daily-driver tools: the seven memory verbs
 ([MEMORY_VERBS v1](../protocol/MEMORY_VERBS_v1.md)), `search`, `query`,
 `get_page`, `put_page`, `capture`, graph reads and skills. It is the surface every
-new registration gbrain writes pins (a bare `serve` still defaults to full). A parameter it leaves out is still accepted,
-and `request_tools` returns full schemas or widens the session to a left-out tool. `--surface full` lists every
+new registration gbrain writes pins (a bare `serve` still defaults to full). A parameter it leaves out is refused (`param_not_on_surface`) apart from a short reviewed list,
+and `request_tools` returns the schemas this surface may pass or widens the session to a left-out tool. `--surface full` lists every
 operation (`put_pages`, admin and tuning ops) and is the opt-in; `--surface verbs`
 lists only the seven verbs.
 
@@ -176,7 +185,8 @@ claude mcp add gbrain -t http \
 Replace the host with your MagicDNS name (or your ngrok domain) and
 `YOUR_TOKEN` with a token from `gbrain auth create "claude-code"`.
 
-> A `gbrain auth create` token is a long-lived, full-access secret. Keep it
+> A `gbrain auth create` token is a long-lived secret that carries its grant's
+> scopes (full-access when minted without `--scopes`). Keep it
 > private (it lands in `~/.claude.json`), and prefer a scoped/short-lived token
 > where your host supports one.
 

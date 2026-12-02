@@ -22,7 +22,7 @@ import { readManagedMode } from '../persistence/managed-mode.ts';
 import { maintenanceAttribution, principalAttribution } from '../persistence/attribution.ts';
 import type { Principal } from '../persistence/model.ts';
 import { stepFenceWalk, type FenceWalk } from '../fence-scan.ts';
-import { BODY_LEAD_BYTES, BODY_STAGING_HARD_MS, BODY_STAGING_IDLE_MS, PROJECTION_LOCK_HOLD_BYTES, SEGMENTED_CREATE_SEAL_MAX_BYTES, STAGE_BATCH_BYTES } from './limits.ts';
+import { BODY_LEAD_BYTES, BODY_STAGING_HARD_MS, BODY_STAGING_IDLE_MS, PROJECTION_LOCK_HOLD_BYTES, SEGMENTED_CREATE_SEAL_MAX_BYTES, stageBatchBytes } from './limits.ts';
 import type { BodyRegion, BodyStagingKind, BodyStorage, JsonObject, ManifestRow, ManifestRowInput, SegmentChunkInput,
   SegmentedBodyColumns, SegmentTextInput } from './types.ts';
 import { regionTrust, segmentStream, SEGMENTER_VERSION, type StoredRegion } from './segmenter.ts';
@@ -98,6 +98,8 @@ export interface PreparedSegmentedBody {
   body: SegmentedBodyColumns;
   /** No manifest row changed: the write changes metadata only. */
   bodyUnchanged: boolean;
+  /** GST-4056: no manifest row changed and none closed, so the body text is the stored one, whatever chunk projection the write rebuilds. */
+  textUnchanged: boolean;
   rows: { texts: number; manifest: number; chunks: number };
   /** `chunk_index` of every chunk row this preparation staged; the flip drops any other row staged under `newGeneration` (a dead preparation's). */
   stagedChunkIndexes: number[];
@@ -111,11 +113,11 @@ export interface PreparedSegmentedBody {
  * collecting its own write (`principal`, else the local maintenance writer).
  * On any other brain they run directly.
  */
-export async function segmentWriteScope(engine: BrainEngine, sourceId: string, principal?: Principal):
+export async function segmentWriteScope(engine: BrainEngine, sourceIds: string | readonly string[], principal?: Principal):
   Promise<<T>(fn: (exec: BrainEngine) => Promise<T>) => Promise<T>> {
   if (!await readManagedMode(engine)) return fn => fn(engine);
   const attribution = principal ? principalAttribution(principal) : await maintenanceAttribution(engine);
-  return fn => engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], () => fn(tx), attribution));
+  return fn => engine.transaction(tx => withCoordinatedWrite(tx, typeof sourceIds === 'string' ? [sourceIds] : [...sourceIds], () => fn(tx), attribution));
 }
 
 /** A region of a string as a byte stream, sliced on code-point boundaries. */
@@ -227,7 +229,7 @@ async function stageBody(engine: BrainEngine, input: SegmentedBodyInput, staging
     if (same) same.push(row); else byKey.set(key, [row]);
   }
   const writes = await segmentWriteScope(engine, input.sourceId, { kind: input.owner.principalKind as Principal['kind'], id: input.owner.principalId });
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
+  const batchBytes = stageBatchBytes(engine.kind);
   const expectedGeneration = input.live?.generation ?? 0;
   const newGeneration = expectedGeneration + 1;
   const pageId = input.live?.id ?? 0;
@@ -327,7 +329,7 @@ async function stageBody(engine: BrainEngine, input: SegmentedBodyInput, staging
     if (createChunks) await stageOccurrenceChunks(engine, { pageId: 0, sourceId: input.sourceId, slug: input.slug, generation: newGeneration, occurrences: rows,
       title: input.title, frontmatter: input.frontmatter, flags: body.body_flags, chunking: input.chunking, retiredOccurrences: [], hold: createChunks.chunks });
     return { stagingId, expectedGeneration, newGeneration, createRows: rows, createChunks, closeOccurrences: [], retireChunkOccurrences: [],
-      unchunked: createChunks ? 0 : rows.length, priorStale: false, body, bodyUnchanged: false, rows: { texts, manifest: rows.length, chunks: createChunks?.chunks.length ?? 0 }, stagedChunkIndexes: [] };
+      unchunked: createChunks ? 0 : rows.length, priorStale: false, body, bodyUnchanged: false, textUnchanged: false, rows: { texts, manifest: rows.length, chunks: createChunks?.chunks.length ?? 0 }, stagedChunkIndexes: [] };
   }
   if (changed.length) await writes(exec => exec.stageManifestRows(changed));
   await faultPoint('segmented:manifest_staged', { sourceId: input.sourceId });
@@ -341,7 +343,8 @@ async function stageBody(engine: BrainEngine, input: SegmentedBodyInput, staging
   const priorStale = !!live && await hasStaleChunks(engine, live.id, expectedGeneration, liveRows.map(row => Number(row.occurrenceId)));
   return { stagingId, expectedGeneration, newGeneration, createRows: null, createChunks: null, closeOccurrences, retireChunkOccurrences,
     unchunked: input.chunking.quarantined ? 0 : chunkable.length - chunks.occurrences, priorStale, body,
-    bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, rows: { texts, manifest: changed.length, chunks: chunks.rows },
+    bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, textUnchanged: changed.length === 0 && closeOccurrences.length === 0,
+    rows: { texts, manifest: changed.length, chunks: chunks.rows },
     stagedChunkIndexes: chunks.indexes };
 }
 
@@ -391,7 +394,7 @@ export async function stageOccurrenceChunks(engine: BrainEngine, input: { pageId
   /** The page's fence-chunk budget when one page is chunked over several calls (the re-chunk, page-body/rechunk.ts); default a new one. */
   fenceBudget?: FenceChunkBudget }): Promise<{ rows: number; occurrences: number; indexes: number[] }> {
   if (input.chunking.quarantined || !input.occurrences.length) return { rows: 0, occurrences: 0, indexes: [] };
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
+  const batchBytes = stageBatchBytes(engine.kind);
   const fenceBudget = input.fenceBudget ?? newFenceChunkBudget();
   let ledger: BodyLedger | undefined;
   let rows = 0, done = 0;
@@ -465,9 +468,9 @@ export async function stageOccurrenceChunks(engine: BrainEngine, input: { pageId
 
 /** The stored body of `pageId` at `generation` (default live), region by region, one segment at a time. */
 export async function* readSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string,
-  opts: { generation?: number } = {}): AsyncIterable<{ region: BodyRegion; bytes: Uint8Array }> {
-  const { rows } = await readTiledManifest(engine, pageId, opts.generation);
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
+  opts: { generation?: number; bodyBytes?: number } = {}): AsyncIterable<{ region: BodyRegion; bytes: Uint8Array }> {
+  const { rows } = await readTiledManifest(engine, pageId, opts.generation, opts.bodyBytes);
+  const batchBytes = stageBatchBytes(engine.kind);
   for (let start = 0; start < rows.length;) {
     let end = start, bytes = 0;
     while (end < rows.length && (end === start || bytes + rows[end]!.byteLen <= batchBytes)) bytes += rows[end++]!.byteLen;
@@ -482,9 +485,13 @@ export async function* readSegmentedBody(engine: BrainEngine, pageId: number, so
   }
 }
 
-/** The whole body of a segmented page as strings. Only for pages within the single-string ceiling (callers check `body_bytes`). */
-export async function materializeSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string): Promise<{ compiled_truth: string; timeline: string }> {
+/**
+ * The whole body of a segmented page as strings, at `opts.generation` (default live; `opts.bodyBytes` its known size).
+ * Only for pages within the single-string ceiling (callers check `body_bytes`).
+ */
+export async function materializeSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string,
+  opts: { generation?: number; bodyBytes?: number } = {}): Promise<{ compiled_truth: string; timeline: string }> {
   const parts: Record<BodyRegion, string[]> = { truth: [], timeline: [] };
-  for await (const part of readSegmentedBody(engine, pageId, sourceId)) parts[part.region].push(utf8.decode(part.bytes));
+  for await (const part of readSegmentedBody(engine, pageId, sourceId, opts)) parts[part.region].push(utf8.decode(part.bytes));
   return { compiled_truth: parts.truth.join(''), timeline: parts.timeline.join('') };
 }

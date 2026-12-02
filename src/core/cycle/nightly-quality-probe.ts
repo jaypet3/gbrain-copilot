@@ -28,6 +28,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
+import { INSTALL_PIN } from '../install-ref.ts';
 
 import {
   logQualityProbeEvent,
@@ -35,7 +36,7 @@ import {
   type QualityProbeAuditEvent,
   type QualityProbeFailure,
 } from '../audit-quality-probe.ts';
-import { withChatCallMeter, type ChatCallMeter } from '../ai/chat-usage.ts';
+import { withChatCallMeter, withDefaultChatPhase, type ChatCallMeter } from '../ai/chat-usage.ts';
 import { withBudgetTracker } from '../ai/gateway.ts';
 import {
   BudgetExhausted,
@@ -347,7 +348,7 @@ export async function runNightlyQualityProbe(deps: NightlyProbeDeps): Promise<Ni
     // row says why instead of blaming a file in the user's brain repo.
     const detail =
       `the nightly fixture is not readable at ${fixturePath}, so the probe gave no quality signal. ` +
-      `Reinstall gbrain (bun install -g github:garrytan/gbrain) and run gbrain doctor. See docs/eval-bench.md#nightly-cross-modal-quality-probe-opt-in-autopilot`;
+      `Reinstall gbrain (bun install -g ${INSTALL_PIN}) and run gbrain doctor. See docs/eval-bench.md#nightly-cross-modal-quality-probe-opt-in-autopilot`;
     process.stderr.write(`[nightly-quality-probe] ${detail}\n`);
     logQualityProbeEvent({
       outcome: 'skipped',
@@ -410,8 +411,10 @@ export async function runNightlyQualityProbe(deps: NightlyProbeDeps): Promise<Ni
     const runTracker = tracker;
     meter = { calls: 0, cost_usd: 0, unpriced_calls: 0, ...(policy.pricingOverrides ? { pricing_overrides: policy.pricingOverrides } : {}) };
     const runMeter = meter;
-    await withBudgetTracker(runTracker, () => withChatCallMeter(runMeter, () =>
-      deps.runLongMemEval({ fixturePath, outputPath: lmeOutPath, searchConfigSnapshot, modelRoutes })));
+    // #10425: the run's calls carry its phase in chat_usage_log; an enclosing job's phase still wins.
+    const metered = <T>(stage: () => Promise<T>): Promise<T> => withDefaultChatPhase('phase:nightly_quality_probe', () =>
+      withBudgetTracker(runTracker, () => withChatCallMeter(runMeter, stage)));
+    await metered(() => deps.runLongMemEval({ fixturePath, outputPath: lmeOutPath, searchConfigSnapshot, modelRoutes }));
     if (runTracker.exhausted) {
       const fields = stopped();
       process.stderr.write(`[nightly-quality-probe] ${fields.detail}\n`);
@@ -432,13 +435,12 @@ export async function runNightlyQualityProbe(deps: NightlyProbeDeps): Promise<Ni
       });
       return { outcome: 'budget_exceeded', exit_code: 1, detail: fields.detail };
     }
-    const { exitCode, summary } = await withBudgetTracker(runTracker, () => withChatCallMeter(runMeter, () =>
-      deps.runCrossModalBatch({
-        batchPath: lmeOutPath,
-        summaryPath,
-        maxUsd,
-        modelRoutes,
-      })));
+    const { exitCode, summary } = await metered(() => deps.runCrossModalBatch({
+      batchPath: lmeOutPath,
+      summaryPath,
+      maxUsd,
+      modelRoutes,
+    }));
 
     const verdict: NightlyProbeResult['outcome'] = (() => {
       if (runTracker.exhausted) return 'budget_exceeded';

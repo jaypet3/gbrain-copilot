@@ -30,7 +30,7 @@ This skill guarantees:
 - Results saved as reports: `reports/{job-name}/{YYYY-MM-DD-HHMM}.md`
 - One entry point: every job, workspace script and hook calls gbrain through
   one wrapper that sets `GBRAIN_HOME` and keeps stderr and the exit code
-  ([the wrapper](https://github.com/garrytan/gbrain/blob/master/docs/guides/cron-schedule.md#calling-gbrain-unattended))
+  ([the wrapper](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/cron-schedule.md#calling-gbrain-unattended))
 
 ## Phases
 
@@ -48,7 +48,7 @@ This skill guarantees:
    environment than your shell, so a bare `gbrain` (or `bun run src/cli.ts`)
    can find no database (every lookup silently empty) or act as a second host
    (`refresh_not_owner`). Register `gbrain-run <args>`, the wrapper in
-   [cron-schedule.md](https://github.com/garrytan/gbrain/blob/master/docs/guides/cron-schedule.md#calling-gbrain-unattended):
+   [cron-schedule.md](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/cron-schedule.md#calling-gbrain-unattended):
    it sets `GBRAIN_HOME` (never `HOME`), loads the brain's env file and runs
    the installed binary. Log stderr to a file, check the exit code, keep hook
    output off stdout, and give each call a timeout of at least 10 s.
@@ -85,8 +85,8 @@ a crontab edit. Concurrency budget: `parallel × workers × 2 ≈ 32`
 connections during the wave (each per-file worker opens its own
 2-connection pool). Stay under your Postgres `max_connections` setting.
 
-**Avoid (legacy)**: separate `gbrain sync --source default` and
-`gbrain sync --source zion-brain` entries staggered by 5 minutes. They
+**Avoid (legacy)**: separate `gbrain sync --source source-a` and
+`gbrain sync --source source-b` entries staggered by 5 minutes. They
 require manual deconfliction every time a new source is added, and a
 slow source can race a fast source on the legacy global `gbrain-sync`
 lock (v0.40.3.0+ uses per-source `gbrain-sync:<sourceId>` locks but the
@@ -107,21 +107,22 @@ On a managed brain, install this line instead, on the host that owns the
 sources:
 
 ```cron
-*/15 * * * * gbrain-run sources refresh <id> >> /tmp/gbrain-cron.log 2>&1; gbrain-run sync --all --no-pull --hard-deadline 13m >> /tmp/gbrain-cron.log 2>&1
+*/15 * * * * gbrain-run sources git-reconcile >> /tmp/gbrain-cron.log 2>&1; gbrain-run sync --all --no-pull --hard-deadline 13m >> /tmp/gbrain-cron.log 2>&1
 ```
 
-- `gbrain sources refresh <id>` is the only way a managed checkout takes
-  upstream commits (a fetch and `git merge --ff-only`, then a managed sync of
-  the sources on that checkout). Add one refresh per checkout that tracks a
-  remote, with its real source id; drop it for checkouts with no remote. The
-  `;` is deliberate: the sync still runs when a refresh refuses.
+- `gbrain sources git-reconcile` brings every checkout on the host level with
+  its upstream; a managed checkout goes through `gbrain sources refresh` (a
+  fetch and `git merge --ff-only`, then a managed sync of its sources), the
+  only way it takes upstream commits. A level checkout costs one fetch, and
+  autopilot already runs it each tick. The `;` is deliberate: the sync still
+  runs when a reconcile refuses.
 - `refresh_diverged`: the checkout has commits its upstream lacks, so
   something commits outside gbrain (usually a script that writes files and
   runs `git commit` in the checkout). Fix that writer so it commits with
   `gbrain git commit-push -- <paths>`, then reconcile as the refusal says
   (`gbrain git commit-push --push-only --keep-checkout`, after the user
   agrees); never force the checkout
-  ([scripts and the managed checkout](https://github.com/garrytan/gbrain/blob/master/docs/guides/shared-checkout-git.md#scripts-and-the-managed-checkout)).
+  ([scripts and the managed checkout](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/shared-checkout-git.md#scripts-and-the-managed-checkout)).
 - `--hard-deadline 13m` stays under the 15-minute interval. Managed sync takes
   no per-source lock, so a run that outlives the interval would overlap the
   next tick. A run stopped at its deadline ends `resumable` and the next tick
@@ -153,7 +154,7 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
 - A job's lookups all come back empty, or its log shows `no_brain` or `GBRAIN_DB_ACCESS no_url`: the job runs without the brain's config. Call gbrain through the wrapper; an empty result from a job whose stderr went to `/dev/null` is not evidence of "no notes".
 - `refresh_not_owner` from cron while the same refresh works by hand: the job resolves another gbrain home, so it is another host. The refusal names the identity file, `HOME` and `GBRAIN_HOME` it read; set the owner's `GBRAIN_HOME` in the wrapper. Never copy or delete a `host.json`.
 - A `--json` caller fails to parse gbrain's output: something the wrapper runs prints to stdout. Send that hook's output to a log file.
-- Calls time out in the job but finish by hand: a cold start takes seconds. Raise the timeout to at least 10 s in both the shell and the runtime that spawns it, and use the [warm CLI socket](https://github.com/garrytan/gbrain/blob/master/docs/guides/cli-socket.md).
+- Calls time out in the job but finish by hand: a cold start takes seconds. Raise the timeout to at least 10 s in both the shell and the runtime that spawns it, and use the [warm CLI socket](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/cli-socket.md).
 - Exit 10 from a scheduled write: it was accepted and is still pending, not lost or "not found". Poll `gbrain write-request <request_id>` before retrying or reporting it.
 
 ## Anti-Patterns

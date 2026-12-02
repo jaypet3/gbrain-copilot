@@ -241,12 +241,17 @@ describe('mcpOperations filter — localOnly ops are excluded from the HTTP-expo
       'file_verify',
       'get_recent_transcripts',
       'get_skill_retention',
+      // GST-3825 H1: recomputes household readers on the brain host only (gbrain household replace).
+      'household_replace',
       'import_skill_proposal',
       'migrate_embeddings',
       'prune_skill_revisions',
       'purge_deleted_pages',
       'retain_skill_revision',
       'sources_inspect',
+      // GST-1943: the storage manifest's writers run from the trusted local CLI only.
+      'storage_register',
+      'storage_update',
       'sync_brain',
       // W9F item 8: the CLI delegates rebuild to a resident owner over IPC.
       'takes_rebuild',

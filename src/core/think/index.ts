@@ -23,27 +23,30 @@ import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
 import type { SearchResult } from '../types.ts';
 import { runGather, renderPagesBlockDetailed, pagesBlockExcerptLen, takesHitToTakeForPrompt, selectRelevantExcerpt } from './gather.ts';
 import { readThinkPagesBudget } from './pages-budget.ts';
-import { stampPageTrust, stampRowTrust } from '../eligibility/stamp.ts';
+import { dropHeldFenceRows, stampPageTrust, stampRowTrust } from '../eligibility/stamp.ts';
 import { fenceTranscriptText, neutralizeToolCalls, quoteLabel } from '../search/transcript-quote.ts';
 import { renderTakesBlock } from './sanitize.ts';
 import { buildThinkSystemPrompt, buildThinkUserMessage } from './prompt.ts';
 import { resolveCitations, type ParsedCitation } from './cite-render.ts';
-import { resolveOwnerHolder } from '../owner-holder.ts';
+import { resolveOwnerHolders } from '../owner-holder.ts';
 import { resolveModel } from '../model-config.ts';
 import { chat as gatewayChat, probeChatModel, isThinkingModel, type ChatResult } from '../ai/gateway.ts';
 import { withDefaultChatPhase } from '../ai/chat-usage.ts';
 import { AIConfigError } from '../ai/errors.ts';
 import { normalizeModelId } from '../model-id.ts';
 import { hasAnthropicKey } from '../ai/anthropic-key.ts';
-import { resolveThinkWindow } from './temporal-window.ts';
+import { resolveThinkWindow, trajectoryPointsInWindow } from './temporal-window.ts';
 import { resolveThinkTemporalContext } from './temporal-context.ts';
-import { resolveExcludePrivatePages } from '../search/private-visibility.ts';
+import { ownerWidened, resolveExcludePrivatePages, worldOnlyFacts } from '../search/private-visibility.ts';
 import { deliverEvidence, effectivePlan, resolveEvidencePlan, EVIDENCE_BLOCK_CHAR_CAP, THINK_RETURN_UNIT_CONFIG_KEY, type DeliveryMeta } from '../search/evidence-delivery.ts';
 import { evidenceTitlesEnabled } from '../search/evidence-date.ts';
 import { startThinkDecide, thinkAbstainResult, type ThinkAbstention } from './decide.ts';
 import { classifyIntent } from './intent.ts';
-import { deriveTrust, type TaintRef } from '../trust/taint.ts';
+import { declareDerivation, deriveTrust, type TaintRef } from '../trust/taint.ts';
+import { withGuestAnswer, type GuestStamp } from '../guests/marker.ts';
 import { publishSinglePage, THINK_SYNTHESIS_KIND } from '../generations/adapters/single-page.ts';
+import { maintenancePreflight, publishMaintenancePage } from '../persistence/prepared-maintenance.ts';
+import { serializeMarkdown } from '../markdown.ts';
 
 /** Anthropic Messages client interface — same shape used by subagent.ts so test stubs can be shared. */
 export interface ThinkLLMClient {
@@ -230,10 +233,17 @@ export interface ThinkResult {
    * `think.excerpt_ceiling_chars`) and soft; see think/pages-budget.ts.
    */
   evidence_truncated?: boolean;
+  /** GBRA-504: the outside-guest notes that reached the prompt; `answer` then ends with the fixed guest line gbrain appends. */
+  guest_evidence?: Array<{ source_id: string; slug: string; guest: GuestStamp }>;
   /** Gathered pages with the revision retrieved, for retrieval-feedback recording; the op layer strips it. */
   feedback_evidence?: Array<{ source_id: string; slug: string; content_hash: string | null }>;
   /** #5575 I2: every page, take and trajectory fact placed in the synthesis prompt; `persistSynthesis` taints from them. The op layer strips it. */
   taint_refs?: TaintRef[];
+  /**
+   * GBRA-498: what reaches the prompt beyond taint_refs, for room marks only: the anchor and the graph pages the prompt
+   * names, and a calibration profile (no page or fact id, so the answer is unknown). Never feeds trust derivation.
+   */
+  room_extra?: Array<{ table: 'pages'; sourceId: string; slug: string } | { table: 'calibration'; id: number }>;
   /** Only set when --save was true and the caller persisted a synthesis page. */
   savedSlug?: string;
   /**
@@ -582,10 +592,12 @@ async function renderThinkPages(engine: BrainEngine, opts: RunThinkOpts, pages: 
     excludePrivate: opts.excludePrivate ?? await resolveExcludePrivatePages(engine, opts.remote),
     requireSafeChunks: opts.remote !== false,
   });
+  // GST-2900: delivery re-reads page text from the database, so the held fence rows are dropped again (GST-2891).
+  const results = worldOnlyFacts(opts.remote) ? await dropHeldFenceRows(engine, delivered.results) : delivered.results;
   const rendered = applied.unit === 'auto'
-    ? renderPagesBlockDetailed(delivered.results, excerptLen, opts.question,
+    ? renderPagesBlockDetailed(results, excerptLen, opts.question,
       { verbatim: r => r.delivered?.reason !== 'not_conversation' && r.delivered?.reason !== 'conversation_over_budget', verbatimLen: EVIDENCE_BLOCK_CHAR_CAP, timeZone, titles })
-    : renderPagesBlockDetailed(delivered.results, EVIDENCE_BLOCK_CHAR_CAP, opts.question, { verbatim: true, timeZone, titles });
+    : renderPagesBlockDetailed(results, EVIDENCE_BLOCK_CHAR_CAP, opts.question, { verbatim: true, timeZone, titles });
   return { pagesBlock: rendered.text, evidenceTruncated: rendered.truncated, evidenceDelivery: delivered.delivery };
 }
 
@@ -610,6 +622,44 @@ async function embedThinkQuestion(engine: BrainEngine, opts: RunThinkOpts, warni
     return undefined;
   }
 }
+async function loadThinkCalibrationBlock(
+  engine: BrainEngine,
+  opts: RunThinkOpts,
+  warnings: string[],
+): Promise<{ holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null } | undefined> {
+  try {
+    const { getLatestProfile } = await import('../../commands/calibration.ts');
+    const resolvedOwner = await resolveOwnerHolders(engine, {
+      override: opts.calibrationHolder,
+      configValue: await engine.getConfig('emotional_weight.user_holder'),
+      remote: opts.remote !== false,
+    });
+    const profile = await getLatestProfile(engine, {
+      holder: resolvedOwner.canonical,
+      holders: resolvedOwner.holders,
+      ...(opts.allowedSources?.length
+        ? { sourceIds: opts.allowedSources }
+        : opts.sourceId
+          ? { sourceId: opts.sourceId }
+          : {}),
+    });
+    if (profile) {
+      return {
+        holder: profile.holder,
+        patternStatements: profile.pattern_statements,
+        activeBiasTags: profile.active_bias_tags,
+        brier: profile.brier,
+      };
+    }
+    warnings.push('NO_CALIBRATION_PROFILE');
+  } catch (err) {
+    // D6: code-only on the wire; raw exception text goes to server logs.
+    warnings.push('CALIBRATION_FETCH_FAILED');
+    process.stderr.write(`[think] calibration fetch failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+  return undefined;
+}
+
 /**
  * Run the think pipeline. Returns a ThinkResult — caller decides whether
  * to print, persist as synthesis page, or surface as MCP response.
@@ -664,7 +714,7 @@ export async function runThink(
     anchor: opts.anchor,
     questionEmbedding,
     ...(window ? { window } : {}),
-    takesHoldersAllowList: opts.remote === false ? opts.takesHoldersAllowList : opts.takesHoldersAllowList ?? ['world'],
+    takesHoldersAllowList: opts.remote === false ? opts.takesHoldersAllowList : opts.takesHoldersAllowList ?? (ownerWidened() ? undefined : ['world']),
     excludePrivate: opts.excludePrivate ?? await resolveExcludePrivatePages(engine, opts.remote),
     remote: opts.remote,
     ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
@@ -676,8 +726,8 @@ export async function runThink(
   // legitimately-empty one for MCP/remote callers.
   for (const w of gather.warnings) warnings.push(w);
   if (gather.diagnostics.window?.dropped) warnings.push(`WINDOW_EXCLUDED_${gather.diagnostics.window.dropped}_PAGES`);
-  // #5575 A6: every page and take reaches the prompt with its trust tier.
-  await stampPageTrust(engine, gather.pages);
+  // #5575 A6: every page and take reaches the prompt with its trust tier; GST-2900 drops held fence rows for world-only callers.
+  gather.pages = await stampPageTrust(engine, gather.pages, undefined, undefined, worldOnlyFacts(opts.remote));
   gather.takes = await stampRowTrust(engine, 'takes', gather.takes, t => ('take_id' in t ? t.take_id : (t as { id: number }).id));
 
   // Render evidence blocks for the prompt. #4510: the per-page excerpt is
@@ -697,34 +747,9 @@ export async function runThink(
   // v0.36.1.0 (E1) — optional calibration profile retrieval. When enabled
   // and a profile exists, inject it per D22 (after retrieval, before question).
   // When enabled and no profile, fall back to baseline + warn.
-  let calibrationBlockOpts:
-    | { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null }
-    | undefined;
-  if (opts.withCalibration) {
-    try {
-      const { getLatestProfile } = await import('../../commands/calibration.ts');
-      const profile = await getLatestProfile(engine, {
-        holder: resolveOwnerHolder({
-          override: opts.calibrationHolder,
-          configValue: await engine.getConfig('emotional_weight.user_holder'),
-        }),
-      });
-      if (profile) {
-        calibrationBlockOpts = {
-          holder: profile.holder,
-          patternStatements: profile.pattern_statements,
-          activeBiasTags: profile.active_bias_tags,
-          brier: profile.brier,
-        };
-      } else {
-        warnings.push('NO_CALIBRATION_PROFILE');
-      }
-    } catch (err) {
-      // D6: code-only on the wire; raw exception text goes to server logs.
-      warnings.push('CALIBRATION_FETCH_FAILED');
-      process.stderr.write(`[think] calibration fetch failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    }
-  }
+  const calibrationBlockOpts = opts.withCalibration
+    ? await loadThinkCalibrationBlock(engine, opts, warnings)
+    : undefined;
 
   // v0.40.2.0 — trajectory injection for temporal / knowledge_update
   // intents. Default ON (Eng D1). `think.trajectory_enabled` config flag
@@ -740,7 +765,7 @@ export async function runThink(
       const trajIntent = thinkDecide ? await thinkDecide.trajectoryIntent(classifyIntent(opts.question)) : classifyIntent(opts.question);
       if (trajIntent === 'temporal' || trajIntent === 'knowledge_update') {
         const { extractCandidateEntities } = await import('./entity-extract.ts');
-        const retrievedSlugs = gather.pages.map(p => p.slug);
+        const retrievedSlugs = [...gather.pages.map(p => p.slug), ...gather.outsideWindowSlugs];
         const candidates = extractCandidateEntities(opts.question, retrievedSlugs);
         if (candidates.length > 0) {
           const { resolveEntitySlugWithSource } = await import('../entities/resolve.ts');
@@ -771,7 +796,7 @@ export async function runThink(
                     entitySlug: resolved.slug,
                     ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
                     ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
-                    ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+                    ...(opts.remote !== undefined ? { remote: worldOnlyFacts(opts.remote) } : {}),
                     excludePrivate,
                     kind: 'all',
                     limit: 100,
@@ -782,13 +807,9 @@ export async function runThink(
                   if (err instanceof OperationTimeoutError) return [];
                   throw err;
                 });
-                const boundedPoints = window ? points.filter(point => {
-                  const ms = point.valid_from.getTime();
-                  const outside = (window.startMs !== null && ms < window.startMs)
-                    || (window.endMs !== null && ms > window.endMs);
-                  if (outside) trajectoryExcludedCount++;
-                  return !outside;
-                }) : points;
+                const windowed = window ? trajectoryPointsInWindow(points, window) : { kept: points, excluded: 0 };
+                trajectoryExcludedCount += windowed.excluded;
+                const boundedPoints = windowed.kept;
                 if (boundedPoints.length === 0) return null;
                 trajectoryFactIds.push(...boundedPoints.map(point => point.fact_id));
                 const fmt = formatTrajectoryBlock(boundedPoints, resolved.slug, {
@@ -892,9 +913,9 @@ export async function runThink(
       // Degrade gracefully: return the gather without synthesis. Better than throwing.
       return {
         question: opts.question,
-        answer: modelProblem
+        ...withGuestAnswer(gather.pages, { answer: modelProblem
           ? `(model "${modelUsed}" not usable — ${detail}${fix})`
-          : '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)',
+          : '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)' }),
         citations: [],
         gaps: [
           modelProblem
@@ -910,6 +931,9 @@ export async function runThink(
         synthesisOk: false,  // #1698: no LLM ran — never persist this
         synthesis_status: modelProblem ? 'model_unusable' : 'no_llm',
         ...(stubExtractive ? { extractive: stubExtractive } : {}),
+        // GBRA-498: the extractive digest quotes the gathered pages, so a room marks this answer from them too.
+        taint_refs: [...gather.pages.map(pg => ({ table: 'pages' as const, sourceId: pg.source_id ?? 'default', slug: pg.slug })),
+          ...gather.takes.map(t => ({ table: 'takes' as const, id: t.take_id }))],
         usage: null,         // [E2] no LLM ran — no accounting
         ...windowMeta,
         diagnostics: {
@@ -1031,7 +1055,7 @@ export async function runThink(
 
   return {
     question: opts.question,
-    answer: response.answer, ...(synthesisStatus === 'ok' ? await groundThinkAnswer(engine, response.answer, [opts.question, pagesBlock, takesBlock, graphBlock ?? '', trajectoryBlock], warnings) : {}),
+    ...withGuestAnswer(gather.pages, { answer: response.answer, ...(synthesisStatus === 'ok' ? await groundThinkAnswer(engine, response.answer, [opts.question, pagesBlock, takesBlock, graphBlock ?? '', trajectoryBlock], warnings) : {}) }),
     citations: resolved.citations,
     gaps: response.gaps,
     pagesGathered: gather.pages.length,
@@ -1049,6 +1073,9 @@ export async function runThink(
     feedback_evidence: gather.pages.map(pg => ({ source_id: pg.source_id ?? 'default', slug: pg.slug, content_hash: pg.content_hash ?? null })),
     taint_refs: [...gather.pages.map(pg => ({ table: 'pages' as const, sourceId: pg.source_id ?? 'default', slug: pg.slug })),
       ...gather.takes.map(t => ({ table: 'takes' as const, id: t.take_id })), ...trajectoryFactIds.map(id => ({ table: 'facts' as const, id }))],
+    room_extra: [...(graphBlock ? (gather.graphRefs ?? gather.graphSlugs.map(slug => ({ slug, sourceId: opts.sourceId ?? 'default' })))
+      .filter(r => gather.graphSlugs.slice(0, 30).includes(r.slug)).map(r => ({ table: 'pages' as const, sourceId: r.sourceId, slug: r.slug })) : []),
+      ...(calibrationBlockOpts ? [{ table: 'calibration' as const, id: 0 }] : [])],
     ...(extractive ? { extractive } : {}),
     usage, ...(evidenceDelivery ? { evidence_delivery: evidenceDelivery } : {}),
     diagnostics: {
@@ -1131,6 +1158,9 @@ function synthesisSlug(question: string, today: string): string {
  * Synthesis pages are written under `synthesis/<slugified-question>-<date>.md` as a single-item `think_synthesis`
  * generation (GBRA-161 PR 5): bound to the revision the run found before gathering (`persist_base`, else read now), so a
  * page that changed meanwhile is fenced (`generation_fenced`), and the page it replaces is versioned first.
+ * GST-3612: a managed brain publishes the page through the maintenance coordinator (a receipted, revision-bound
+ * `managed_maintenance_page` request at the synthesis's derived tier, database-only like the unmanaged page); a page that
+ * changed meanwhile refuses `revision_conflict`, and a request still publishing throws `write_pending` with its receipt.
  */
 export async function persistSynthesis(
   engine: BrainEngine,
@@ -1163,20 +1193,26 @@ export async function persistSynthesis(
   const base = result.persist_base;
   const expectedRevision = base && base.slug === slug && base.sourceId === sourceId ? base.revision
     : (await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true }))?.revision ?? null;
-  const { pageId } = await publishSinglePage(engine, { kind: THINK_SYNTHESIS_KIND, sourceId, slug, expectedRevision, derivation, page: {
-    title: result.question.slice(0, 200),
+  const title = result.question.slice(0, 200);
+  const frontmatter = {
     type: 'synthesis',
-    compiled_truth: body,
-    frontmatter: {
-      type: 'synthesis',
-      question: result.question,
-      model: result.modelUsed,
-      date: today,
-      pages_gathered: result.pagesGathered,
-      takes_gathered: result.takesGathered,
-      ...(result.persist?.unverified_claims.length ? { unverified_claims: result.persist.unverified_claims.map(c => ({ ...c, sources: ['think evidence'], detected_at: today })) } : {}),
-    },
-  } });
+    question: result.question,
+    model: result.modelUsed,
+    date: today,
+    pages_gathered: result.pagesGathered,
+    takes_gathered: result.takesGathered,
+    ...(result.persist?.unverified_claims.length ? { unverified_claims: result.persist.unverified_claims.map(c => ({ ...c, sources: ['think evidence'], detected_at: today })) } : {}),
+  };
+  const maintenance = await maintenancePreflight(engine, sourceId);
+  let pageId: number | null;
+  if (maintenance) {
+    await publishMaintenancePage(engine, maintenance, slug, serializeMarkdown(frontmatter, body, '', { type: 'synthesis', title, tags: [] }),
+      { expectedRevision, file: false, derivation: declareDerivation(derivation.trust, derivation.inputs) });
+    pageId = (await engine.readPageSnapshot(slug, { sourceId }))?.page.id ?? null;
+  } else {
+    pageId = (await publishSinglePage(engine, { kind: THINK_SYNTHESIS_KIND, sourceId, slug, expectedRevision, derivation,
+      page: { title, type: 'synthesis', compiled_truth: body, frontmatter } })).pageId;
+  }
 
   const persisted = await persistCitations(engine, pageId!, result.citations, scope);
   return { slug, evidenceInserted: persisted.inserted, warnings: persisted.warnings };

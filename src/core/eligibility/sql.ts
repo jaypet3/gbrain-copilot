@@ -11,7 +11,8 @@
  * pages join every search arm already has (pageTrustFloorSql on `p`).
  */
 import { QUARANTINE_KEY } from '../quarantine.ts';
-import { TRUST_TIER_RANK, tiersAtOrAbove, trustRankSql, type TrustTier } from '../trust/tier.ts';
+import { TrustFloorError } from '../engine-errors.ts';
+import { TRUST_TIER_RANK, isTrustTier, tiersAtOrAbove, trustRankSql, type TrustTier } from '../trust/tier.ts';
 import type { ReadEligibility } from './policy.ts';
 
 /** Write-gate reason families that make an unconfirmed row ineligible for proactive injection (CEO-20). */
@@ -23,9 +24,10 @@ export type EligibilityTable = 'facts' | 'takes' | 'timeline_entries' | 'pages';
 
 const tierListSql = (tiers: readonly TrustTier[]) => tiers.map(t => `'${t}'`).join(',');
 
-/** `alias.trust_tier` admitted by a floor; 'TRUE' without one. */
+/** `alias.trust_tier` admitted by a floor; 'TRUE' without one. A floor that names no tier throws `TrustFloorError`. */
 export function trustFloorSql(alias: string, floor: TrustTier | undefined): string {
   if (!floor) return 'TRUE';
+  if (!isTrustTier(floor)) throw new TrustFloorError(floor);
   const tiers = tiersAtOrAbove(floor);
   return tiers.length === 6 ? 'TRUE' : `${alias}.trust_tier IN (${tierListSql(tiers)})`;
 }
@@ -44,6 +46,20 @@ export function quarantinedProjectionHiddenSql(table: Exclude<EligibilityTable, 
       AND elig_qp.deleted_at IS NULL AND ${quarantined('elig_qp')})`;
   }
   return `NOT EXISTS (SELECT 1 FROM pages elig_qp WHERE elig_qp.id = ${alias}.page_id AND ${quarantined('elig_qp')})`;
+}
+
+/**
+ * A deleted page takes its projections with it: a fact held on or about a soft-deleted page (its provenance page
+ * `source_markdown_slug` or its entity page `entity_slug`, in the fact's own source), and a take or timeline entry of
+ * a soft-deleted page, is hidden from every reader until the page is restored. Nothing is changed, so a restore brings
+ * every row back as it was.
+ */
+export function deletedPageProjectionHiddenSql(table: Exclude<EligibilityTable, 'pages'>, alias: string): string {
+  if (table === 'facts') {
+    return `NOT EXISTS (SELECT 1 FROM pages elig_dp WHERE elig_dp.source_id = ${alias}.source_id
+      AND elig_dp.slug = ANY(ARRAY[${alias}.source_markdown_slug, ${alias}.entity_slug]) AND elig_dp.deleted_at IS NOT NULL)`;
+  }
+  return `NOT EXISTS (SELECT 1 FROM pages elig_dp WHERE elig_dp.id = ${alias}.page_id AND elig_dp.deleted_at IS NOT NULL)`;
 }
 
 /**
@@ -71,12 +87,12 @@ export function rederiveHiddenSql(table: EligibilityTable, alias: string): strin
 
 /**
  * The whole row predicate for one projection table under a policy. Always
- * hides quarantined-page projections and rows awaiting re-derivation.
+ * hides deleted-page and quarantined-page projections and rows awaiting re-derivation.
  * Gate holds never reach these tables (write_gate_holds) and purged rows are
  * deleted, so neither needs a clause here.
  */
 export function projectionEligibleSql(table: Exclude<EligibilityTable, 'pages'>, alias: string, policy: ReadEligibility | undefined): string {
-  const clauses = [quarantinedProjectionHiddenSql(table, alias), rederiveHiddenSql(table, alias)];
+  const clauses = [deletedPageProjectionHiddenSql(table, alias), quarantinedProjectionHiddenSql(table, alias), rederiveHiddenSql(table, alias)];
   if (policy?.floor) clauses.push(trustFloorSql(alias, policy.floor));
   if (policy?.suppressFlagged) clauses.push(`NOT ${activationSuppressedSql(table, alias)}`);
   return clauses.join(' AND ');

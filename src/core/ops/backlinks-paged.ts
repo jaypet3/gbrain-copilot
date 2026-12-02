@@ -19,6 +19,8 @@ import {
 } from '../mentions/referrers.ts';
 import { mentionCoverageNotice, readMentionCoverage, type MentionCoverage } from '../mentions/coverage.ts';
 import { readEntityReferencesConfig, readRowPageStatus } from '../entity-references-config.ts';
+import { visiblePageTypes } from './stats-by.ts';
+import { privatePagesFilterForCaller } from '../search/private-visibility.ts';
 
 export interface BacklinkPage {
   rows: ReferenceRow[];
@@ -44,38 +46,57 @@ async function scopeSources(ctx: OperationContext, policy: PageReadPolicy): Prom
   return (await ctx.engine.executeRaw<{ id: string }>('SELECT id FROM sources ORDER BY id')).map(r => r.id);
 }
 
-/** The entity page's source: the first source in scope holding a live page with this slug. */
-async function targetSource(ctx: OperationContext, slug: string, sources: string[]): Promise<string | null> {
+/**
+ * The entity page's source: the first source in scope holding a live page with this slug that the caller may read.
+ * A page the caller cannot read resolves like a missing one, so every later step (the type check, its refusal) answers
+ * the same for both.
+ */
+async function targetSource(ctx: OperationContext, slug: string, sources: string[], excludePrivate: boolean): Promise<string | null> {
+  const readable = excludePrivate ? ` AND ${privatePagesFilterForCaller('p')}` : '';
   const rows = await ctx.engine.executeRaw<{ source_id: string }>(
-    'SELECT source_id FROM pages WHERE slug = $1 AND source_id = ANY($2::text[]) AND deleted_at IS NULL', [slug, sources]);
+    `SELECT p.source_id FROM pages p WHERE p.slug = $1 AND p.source_id = ANY($2::text[]) AND p.deleted_at IS NULL${readable}`, [slug, sources]);
   const found = new Set(rows.map(r => r.source_id));
   return sources.find(s => found.has(s)) ?? null;
 }
 
 async function referrerScope(ctx: OperationContext, slug: string, policy: PageReadPolicy): Promise<{ scope: ReferrerScope; sources: string[] } | null> {
   const sources = await scopeSources(ctx, policy);
-  const sourceId = await targetSource(ctx, slug, sources);
+  const excludePrivate = policy.excludePrivate === true;
+  const sourceId = await targetSource(ctx, slug, sources, excludePrivate);
   if (!sourceId) return null;
   const pack = await loadSourcePack(ctx.engine, sourceId);
-  const excludePrivate = policy.excludePrivate === true;
   return { sources, scope: { slug, sourceId, referrerSources: sources, excludePrivate, pack, keepVisibility: excludePrivate ? ['world'] : ['private', 'world'] } };
 }
 
+/** How many of the caller's most common page types a refusal names next to the referrer and pack types. */
+const NAMED_PAGE_TYPES = 20;
+
+/**
+ * GBRA-449: a type some page the caller can read has (in its scope) is a valid filter even when no referrer of this
+ * page has it: the read answers empty with an info notice naming the referrer types. Only a type no visible page has,
+ * outside the pack and `untyped`, is refused, and the refusal names only types of pages the caller can read.
+ */
 async function assertKnownType(ctx: OperationContext, scope: ReferrerScope, type: string): Promise<void> {
   const declared = (scope.pack?.page_types ?? []).flatMap(pt => [pt.name, ...(pt.aliases ?? [])]);
   if (declared.includes(type) || type === 'untyped') return;
   const observed = await referrerTypes(ctx.engine, scope);
   if (observed.includes(type)) return;
+  const visible = (await visiblePageTypes(ctx, { sourceIds: scope.referrerSources })).map(t => t.type);
+  if (visible.includes(type)) {
+    ctx.emitNotice?.({ code: 'empty_retrieval', kind: 'info',
+      why: `No page linking to ${scope.slug} has type "${type}"; its referrers' types are ${observed.join(', ') || 'none yet'}.` });
+    return;
+  }
   const canonical = (scope.pack?.page_types ?? []).map(pt => pt.name);
-  const valid = [...new Set([...observed, ...canonical, 'untyped'])].sort();
+  const valid = [...new Set([...observed, ...visible.slice(0, NAMED_PAGE_TYPES), ...canonical, 'untyped'])].sort();
   throw opError('invalid_params', `get_backlinks: unknown type "${type}".`,
-    `Use a type this page's referrers have (${observed.join(', ') || 'none yet'}), a schema-pack type or untyped; valid values: ${valid.join(', ')}.`,
+    `Use a type this page's referrers have (${observed.join(', ') || 'none yet'}), another page type in this brain, a schema-pack type or untyped; valid values: ${valid.join(', ')}.`,
     { detail: JSON.stringify({ valid_types: valid, referrer_types: observed }) });
 }
 
 /**
  * `group: "page"`: one page of referring pages. A slug with no live page in
- * scope answers like an empty read (no rows, total 0).
+ * scope, or only pages the caller cannot read, answers like an empty read (no rows, total 0).
  */
 export async function readBacklinkPage(ctx: OperationContext, p: Record<string, unknown>, policy: PageReadPolicy): Promise<BacklinkPage> {
   if (p.group !== 'page') {

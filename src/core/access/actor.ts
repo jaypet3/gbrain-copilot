@@ -16,11 +16,12 @@ import type { AuthInfo } from '../ops/contract.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
 import { hostOnlyError } from '../ops/op-fix.ts';
 import { catalogueError, ERROR_CATALOGUE } from '../error-catalogue.ts';
-import type { CallerAccess } from '../search/private-visibility.ts';
+import { schemaVersionNow, type CallerAccess } from '../search/private-visibility.ts';
 import { identityFor } from './principals.ts';
 import { isMissingSchemaObject } from '../utils.ts';
-import { memberIdentity } from './members.ts';
+import { memberByEmail, memberIdentity } from './members.ts';
 import { folderAccessFor, memberIdentityFor } from './caller.ts';
+import { labelledOnlyFor } from './labelled-only.ts';
 import { markedScopeSources, sourceNotAttested } from './attest-sources.ts';
 import { ACTOR_ARGUMENT, ACTOR_DEFERRED_OPS, ACTOR_HEADER, attestRightFrom, DEFAULT_ATTEST_OPS, EXTERNAL_ID_RE, QM_AUDIENCE_HEADER, type AttestedActor, type AttestRight } from './actor-model.ts';
 
@@ -47,12 +48,12 @@ export async function attestRightOf(engine: Pick<BrainEngine, 'executeRaw'>, cal
   try {
     if (principal?.kind === 'legacy_token') {
       const [row] = await engine.executeRaw<Record<string, unknown>>(
-        `SELECT attest_actor, attest_ops, to_jsonb(access_tokens)->'attest_sources' AS attest_sources, member_id FROM access_tokens WHERE id::text = $1 AND revoked_at IS NULL`, [principal.id]);
+        `SELECT attest_actor, attest_ops, to_jsonb(access_tokens)->'attest_sources' AS attest_sources, to_jsonb(access_tokens)->>'attest_read' AS attest_read, member_id FROM access_tokens WHERE id::text = $1 AND revoked_at IS NULL`, [principal.id]);
       return attestRightFrom(row, 'legacy', row?.member_id);
     }
     if (principal?.kind === 'oauth_client') {
       const [row] = await engine.executeRaw<Record<string, unknown>>(
-        `SELECT attest_actor, attest_ops, to_jsonb(oauth_clients)->'attest_sources' AS attest_sources, member_id, grant_types, client_secret_hash IS NOT NULL AS confidential FROM oauth_clients
+        `SELECT attest_actor, attest_ops, to_jsonb(oauth_clients)->'attest_sources' AS attest_sources, to_jsonb(oauth_clients)->>'attest_read' AS attest_read, member_id, grant_types, client_secret_hash IS NOT NULL AS confidential FROM oauth_clients
          WHERE client_id = $1 AND (to_jsonb(oauth_clients)->>'deleted_at') IS NULL`, [principal.id]);
       const cc = Array.isArray(row?.grant_types) && (row!.grant_types as unknown[]).includes('client_credentials') && row!.confidential === true;
       return attestRightFrom(row, cc ? 'client_credentials' : null, row?.member_id);
@@ -138,6 +139,10 @@ export function actorNotAttested(reason: ActorReason, caller: ActorCaller, ctx: 
         `Remove ${ACTOR_ARGUMENT} from the arguments. A trusted system names the person in the ${ACTOR_HEADER} header from a credential holding the attest right (gbrain auth rescope ... --attest-actor qm on the brain host).`, { reason, docs, detail: `missing=${missing.join(',')}` });
     }
     case 'actor_required':
+      if (ctx.right?.read === 'scope') {
+        return opError('actor_not_attested', `This credential reads and writes only for an attested person (--attest-read scope), and this call names none (no ${ACTOR_HEADER} header), so nothing was read or written.`,
+          `Send ${ACTOR_HEADER} with the person's canonical id on every call from this credential. A call that serves nobody in particular uses a credential without the attest right.`, { reason, docs });
+      }
       return opError('actor_not_attested', `${ctx.op} writes only as an attested person, and this call names none (no ${ACTOR_HEADER} header on a credential holding the attest right), so nothing was written.`,
         `Send ${ACTOR_HEADER} with the person's canonical id from a credential the brain operator granted the attest right (${rescope(['--attest-actor', 'qm']).join(' ')}). To save a fact as yourself, call remember.`, { reason, docs });
     case 'audience_not_supported':
@@ -160,12 +165,9 @@ export function actorUnlinked(externalId: string, transport?: string): Operation
 }
 
 /** The enabled member linked to (system, external_id), with its identity; null when unlinked, disabled or the link tables are missing. */
-export async function linkedMember(engine: Pick<BrainEngine, 'executeRaw'>, system: string, externalId: string): Promise<{ member: string; groups: string[]; identity: string[] } | null> {
+export async function linkedMember(engine: Pick<BrainEngine, 'readLinkedMember'>, system: string, externalId: string): Promise<{ member: string; groups: string[]; identity: string[] } | null> {
   try {
-    const [row] = await engine.executeRaw<{ id: string; groups: string[] | null }>(
-      `SELECT m.id, COALESCE(array_agg(g.group_id ORDER BY g.group_id) FILTER (WHERE g.group_id IS NOT NULL), '{}') AS groups
-       FROM access_member_links l JOIN access_members m ON m.id = l.member_id LEFT JOIN access_group_members g ON g.member_id = m.id
-       WHERE l.system = $1 AND l.external_id = $2 AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL GROUP BY m.id`, [system, externalId]);
+    const row = await engine.readLinkedMember(system, externalId);
     if (!row) return null;
     const groups = row.groups ?? [];
     return { member: row.id, groups, identity: identityFor(row.id, groups) };
@@ -182,7 +184,7 @@ export async function linkedMember(engine: Pick<BrainEngine, 'executeRaw'>, syst
  * live attest right for the system, and a live link from the id to an enabled member. Returns that member's identity;
  * throws actor_not_attested (no_attest_right) or actor_unlinked.
  */
-export async function actorCoverage(engine: Pick<BrainEngine, 'executeRaw'>, caller: ActorCaller, actor: { system: string; external_id: string }, transport?: string, op?: string, source?: string):
+export async function actorCoverage(engine: Pick<BrainEngine, 'executeRaw' | 'readLinkedMember'>, caller: ActorCaller, actor: { system: string; external_id: string }, transport?: string, op?: string, source?: string):
   Promise<{ member: string; groups: string[]; identity: string[] }> {
   const right = await attestRightOf(engine, caller);
   if (!right || right.system !== actor.system) throw actorNotAttested('no_attest_right', caller, { op: op ?? 'stored', transport });
@@ -198,7 +200,7 @@ export async function actorCoverage(engine: Pick<BrainEngine, 'executeRaw'>, cal
  * A stored attested authority (a queued write, an agent job) re-resolved through actorCoverage: the same member must
  * still be covered and, when `op` is given (publication, a job tool call), the operation must still be attested.
  */
-export async function storedActorIdentity(engine: Pick<BrainEngine, 'executeRaw'>, principal: Principal, actor: AttestedActor, op?: string, source?: string): Promise<string[]> {
+export async function storedActorIdentity(engine: Pick<BrainEngine, 'executeRaw' | 'readLinkedMember'>, principal: Principal, actor: AttestedActor, op?: string, source?: string): Promise<string[]> {
   const covered = await actorCoverage(engine, { principal }, actor, undefined, op, source);
   if (covered.member !== actor.member) throw actorUnlinked(actor.external_id);
   return covered.identity;
@@ -209,7 +211,7 @@ export async function storedActorIdentity(engine: Pick<BrainEngine, 'executeRaw'
  * (no granted_sources, no operator hatch), whatever the attest credential's own grants say. An explicit mode, not B's
  * may_act_for path, which relaxes privacy for a one-member audience.
  */
-export async function attestedCallerAccess(engine: Pick<BrainEngine, 'executeRaw'>, actor: AttestedActor, identity: string[]): Promise<Partial<CallerAccess>> {
+export async function attestedCallerAccess(engine: Pick<BrainEngine, 'executeRaw' | 'readFolderAccess'>, actor: AttestedActor, identity: string[]): Promise<Partial<CallerAccess>> {
   return {
     identity,
     audience: [`member:${actor.member}`],
@@ -218,9 +220,10 @@ export async function attestedCallerAccess(engine: Pick<BrainEngine, 'executeRaw
     ...await folderAccessFor(engine, identity),
     privateReadableSources: [],
     hidePrivate: true,
+    labelledOnly: await labelledOnlyFor(engine, [identity]),
     applyRemoteReadPolicy: false,
     restricted: true,
-    remotePolicy: { privacyRelaxed: false, restricted: true },
+    remotePolicy: { privacyRelaxed: false, restricted: true, ...await schemaVersionNow(engine) },
   };
 }
 
@@ -230,19 +233,23 @@ export interface ActorChannels { header?: string | null; audience?: string | nul
 
 /**
  * The attested-actor decision for one remote call, made before any work. Null when the call names no actor (no header,
- * no argument): the caller's own identity or B's audience applies. Otherwise the access record and the arguments with
+ * no argument): the caller's own identity or B's audience applies; GST-1158 F4: a credential whose attest right says
+ * `attest_read = 'scope'` is refused there instead (actor_required), so it never reads as itself. Otherwise the access record and the arguments with
  * `acting_user` stripped, or a refusal: actor_not_attested with its reason, actor_unlinked, or B's
  * on_behalf_of_invalid_audience when an on_behalf_of audience is asserted too.
  */
-export async function resolveAttestedActor(engine: Pick<BrainEngine, 'executeRaw'>, input: {
+export async function resolveAttestedActor(engine: Pick<BrainEngine, 'executeRaw' | 'readLiveMember' | 'readFolderAccess' | 'readLinkedMember'>, input: {
   channels?: ActorChannels; params: Record<string, unknown> | undefined; op: string; opShape: AttestableOpShape | undefined;
   auth?: ActorCaller['auth']; transport?: string; audienceAsserted: boolean;
-}): Promise<{ actor?: AttestedActor; access?: Partial<CallerAccess>; params: Record<string, unknown> } | null> {
+}): Promise<{ actor?: AttestedActor; access?: Partial<CallerAccess>; params: Record<string, unknown>; read?: AttestRight['read'] } | null> {
   const header = input.channels?.header ?? undefined;
   const hasArgument = !!input.params && Object.prototype.hasOwnProperty.call(input.params, ACTOR_ARGUMENT);
   const caller: ActorCaller = { auth: input.auth };
   if (input.channels?.audience != null) throw actorNotAttested('audience_not_supported', caller, { op: input.op, transport: input.transport });
-  if (header === undefined && !hasArgument) return null;
+  if (header === undefined && !hasArgument) {
+    if (input.transport !== 'stdio' && input.auth?.attest?.read === 'scope') throw actorNotAttested('actor_required', caller, { op: input.op, transport: input.transport, right: input.auth.attest });
+    return null;
+  }
   const ctx = { op: input.op, transport: input.transport };
   const argument = hasArgument ? input.params![ACTOR_ARGUMENT] : undefined;
   if ((header !== undefined && !EXTERNAL_ID_RE.test(header)) || (hasArgument && (typeof argument !== 'string' || !EXTERNAL_ID_RE.test(argument)))) {
@@ -264,7 +271,7 @@ export async function resolveAttestedActor(engine: Pick<BrainEngine, 'executeRaw
   const covered = await actorCoverage(engine, caller, { system: right.system, external_id: header }, input.transport);
   const actor: AttestedActor = { system: right.system, external_id: header, member: covered.member };
   const { [ACTOR_ARGUMENT]: _stripped, ...params } = input.params ?? {};
-  return { actor, access: await attestedCallerAccess(engine, actor, covered.identity), params };
+  return { actor, access: await attestedCallerAccess(engine, actor, covered.identity), params, ...(right.read ? { read: right.read } : {}) };
 }
 
 /**
@@ -273,7 +280,7 @@ export async function resolveAttestedActor(engine: Pick<BrainEngine, 'executeRaw
  * is argument_mismatch, so the argument never widens or switches whose notes are read, and never tells an existing id
  * from an unknown one. Every other caller is refused argument_without_attestation as before.
  */
-async function ownMemberArgument(engine: Pick<BrainEngine, 'executeRaw'>, input: { params?: Record<string, unknown>; auth?: ActorCaller['auth']; transport?: string; audienceAsserted: boolean },
+async function ownMemberArgument(engine: Pick<BrainEngine, 'executeRaw' | 'readLiveMember' | 'readLinkedMember'>, input: { params?: Record<string, unknown>; auth?: ActorCaller['auth']; transport?: string; audienceAsserted: boolean },
   argument: string, caller: ActorCaller, ctx: { op: string; transport?: string }): Promise<{ params: Record<string, unknown> }> {
   const own = input.transport === 'stdio' || input.audienceAsserted || !input.auth ? null
     : (await memberIdentityFor(engine, input.auth)).find(p => p.startsWith('member:'))?.slice('member:'.length) ?? null;
@@ -318,6 +325,11 @@ export async function linkMember(engine: BrainEngine, rawMember: unknown, system
   if (opts.dryRun) return { link: { system, external_id: externalId, member_id: member, created_at: null }, applied: false };
   await engine.executeRaw('INSERT INTO access_member_links (system, external_id, member_id) VALUES ($1, $2, $3)', [system, externalId, member]);
   return { link: (await linkRow(engine, system, externalId))!, applied: true };
+}
+
+/** GST-1158: the operator names the member by its declared email (memberByEmail); the link is then exactly linkMember's. */
+export async function linkMemberByEmail(engine: BrainEngine, rawEmail: unknown, system: string, rawId: unknown, opts: { dryRun?: boolean } = {}): Promise<{ link: MemberLink; applied: boolean }> {
+  return linkMember(engine, (await memberByEmail(engine, rawEmail)).id, system, rawId, opts);
 }
 
 /** Removes one link; the next attested call naming the id is refused (actor_unlinked). */

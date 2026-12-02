@@ -12,9 +12,36 @@ stays online? Hosted GBrain at [gbrain.io](https://gbrain.io/?ref=hermes-md) is 
 ## Register (recommended)
 
 ```bash
+gbrain setup hermes        # a release binary: ~/.local/bin/gbrain setup hermes
+```
+
+Setup registers gbrain through Hermes's own CLI: it runs `hermes mcp add`
+(answering its prompts), reads the entry back from `$HERMES_HOME/config.yaml` and
+checks it with `hermes mcp test gbrain`. Hermes's file tools refuse an agent's edit
+of `config.yaml` ("Agent cannot modify security-sensitive configuration"), so
+an agent should run setup rather than edit the file. Setup finds `hermes` on PATH
+or where Hermes's installer puts it (`~/.local/bin/hermes`,
+`$HERMES_HOME/hermes-agent/venv/bin/hermes`); with neither it prints the
+`hermes mcp add` command to run where Hermes is installed (the
+[by-hand command](#register-by-hand) works too). An `mcp_servers.gbrain` entry
+setup did not write (a hosted URL, say) is left alone, `--dry-run` previews and `--remove` runs `hermes mcp remove gbrain`.
+A rerun updates gbrain's own entry and keeps its member binding
+(`--stdio-member`), its connect timeout and, when `GBRAIN_HOME` is unset, the
+brain it already points at. An entry of gbrain's that carries other settings, or
+environment variables beyond `GBRAIN_HOME`, is left alone too (setup says which;
+no stored value goes on a command line). If an update of an enabled entry fails,
+setup puts the previous entry back with `hermes config set`; any failed
+registration exits 1.
+Hermes rewrites `config.yaml` as plain YAML, dropping comments, so setup sets its
+marked hook block aside around the call and puts it back. Then start a new session.
+
+### Register by hand
+
+```bash
 printf 'Y\n' | hermes mcp add gbrain --env GBRAIN_HOME=$HOME --connect-timeout 60 --command $(which gbrain) --args serve --surface starter --advertise verbs
 ```
 
+With a release binary, put `~/.local/bin/gbrain` in place of `$(which gbrain)`.
 The tool list shows the seven memory verbs (`recall`, `remember`, `entity`, …)
 plus `request_tools`; every other operation stays callable, and `request_tools`
 lists it and returns its schema. Drop `--advertise verbs` to list every
@@ -39,11 +66,8 @@ then prompts `Enable all N tools? [Y/n/select]:`. Three gotchas, all observed:
 ## Brain-first instructions
 
 Registering the MCP server only makes the tools available. Agents seldom call a
-brain nobody told them about, so finish the install with:
-
-```bash
-gbrain setup hermes --instructions-only
-```
+brain nobody told them about, so `gbrain setup hermes` also adds the brain-first
+rule (`--instructions-only` does only this part, leaving MCP alone).
 
 It writes one short marked block into `$HERMES_HOME/SOUL.md` (default `~/.hermes/SOUL.md`), after your identity
 text, which stays first and unchanged: before answering any turn,
@@ -79,7 +103,7 @@ hook is not healthy ([repair](../guides/repair.md#turn-hook-not-loaded)).
 `--no-instructions` and `--remove` take the hook and its approval out.
 
 Hermes lists gbrain's tools only inside `tool_search`'s description, so with an
-MCP connection the rule also names them (`mcp_gbrain_recall`, `mcp_gbrain_entity`
+MCP connection the rule also names them (`mcp__gbrain__recall`, `mcp__gbrain__entity`
 and the rest) and says to find them with `tool_search`.
 
 Search results also carry `_meta.brain_hot_memory`, the brain's recent facts.
@@ -139,7 +163,8 @@ hermes -z "ask my gbrain brain: what did I import most recently?"
 
 `hermes -z` prints the final answer on stdout (benign notices may appear on
 stderr). Inside Hermes, gbrain's tools appear namespaced as
-`mcp_gbrain_<tool>` (e.g. `mcp_gbrain_search`).
+`mcp__gbrain__<tool>` (e.g. `mcp__gbrain__search`; Hermes releases before July 2026
+used `mcp_gbrain_<tool>`).
 
 ## Headless auth + model pin
 
@@ -167,9 +192,25 @@ Hermes cron is fully non-interactive, which makes it a natural scheduler for
 brain maintenance:
 
 ```bash
-hermes cron create --name gbrain-sync '0 */4 * * *' 'Run gbrain sync and report anything unusual'
+hermes cron create --name gbrain-sync '0 */4 * * *' 'Run gbrain sync; report only a non-zero exit, with its error code and fix'
 hermes cron tick    # run due jobs once and exit — deterministic testing
 hermes cron list
+```
+
+For health, page on `gbrain doctor --alert`, never on `health_score` or a
+summary of the full doctor report. The score counts advisory warnings (skill
+routing, coaching) the same as an outage; the alert verdict pages only on the
+page class ([doctor --alert](../guides/troubleshooting.md#doctor-alert)):
+
+```bash
+hermes cron create --name gbrain-alert '17 * * * *' 'Run `gbrain doctor --alert --json 2>>~/.gbrain/alert-stderr.log` and read its exit code. 0: say nothing. 17: report each alert.items entry with its fix. 18: report only when alert.consecutive_unknown is 2 or more, with each alert.unknown fix. Any other exit: report the exit code and the last lines of ~/.gbrain/alert-stderr.log. Never report health_score.'
+```
+
+The same rule as a plain crontab line (through the
+[wrapper](../guides/cron-schedule.md#calling-gbrain-unattended)):
+
+```bash
+17 * * * * gbrain-run doctor --alert --json > /tmp/gbrain-alert.json 2>> /tmp/gbrain-alert.err; rc=$?; case $rc in 0) ;; 17) your-notify "gbrain needs action: $(jq -c '[.alert.items[].check]' /tmp/gbrain-alert.json)" ;; 18) [ "$(jq -r '.alert.consecutive_unknown // 0' /tmp/gbrain-alert.json)" -ge 2 ] && your-notify "gbrain health unknown twice in a row" ;; *) your-notify "gbrain doctor --alert failed (exit $rc), see /tmp/gbrain-alert.err" ;; esac
 ```
 
 See [docs/guides/cron-schedule.md](../guides/cron-schedule.md) for the full

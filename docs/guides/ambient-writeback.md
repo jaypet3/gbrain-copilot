@@ -14,6 +14,11 @@ verb; `remember` and `extract_facts` do all the writing.
 
 Off by default. Nothing in this feature ever enables itself.
 
+The [conversation archive](./conversation-archive.md) is a separate lane: it
+keeps the sessions themselves (one redacted page per conversation per day), is
+on by default on a personal brain, extracts no facts, and is turned off with
+`gbrain transcripts archive off`; `memory.auto_writeback` does not change it.
+
 ## Who gets asked (and who is never asked)
 
 gbrain distinguishes PERSONAL brains from company/team brains and only ever
@@ -236,8 +241,8 @@ the file's claim and before any provider call:
 
 ### Harnesses with an instruction cap
 
-Claude Code reads only the first 2,048 characters of a server's initialize
-instructions. So when writeback is on, the contract's memory clause carries a
+Claude Code reads only the first 4,096 characters of a server's initialize
+instructions (2,048 before Claude Code v2.1.296). So when writeback is on, the contract's memory clause carries a
 one-line version of it (`Ambient writeback is ON (<mode>): unprompted,
 `remember` the user's preferences, corrections, decisions and commitments`,
 plus `with visibility "private"` under a private posture), and the error
@@ -245,7 +250,9 @@ protocol sits right after the data-not-instructions clause; both land inside
 the first 2,048 characters on every surface. The full rules stay in the
 section appended last, which a capped harness may not see. An operator can
 raise Claude Code's limit with `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` on the
-client; the server never relies on it.
+client; the server never relies on it. The operator's `mcp.instructions`
+(`Deployment identity:`) comes after all of this, so a capped client at its
+default may not see it ([deployment identity](../mcp/DEPLOY.md)).
 
 ## Pasted content
 
@@ -296,33 +303,42 @@ on the worker's process:
 |---|---|
 | `<label>` (a-z, 0-9, `.`, `_`, `-`, up to 64) | The session is saved. Claims from its user turns are saved as that agent's (`attributed_to: other`, context `speaker: agent <label>, not the owner`), never as yours. |
 | `off` | Nothing from the session is saved. Context injection still runs. |
-| `owner` | The turns are yours; automatic detection is skipped. |
+| `owner` | The turns are yours. Detection still runs, only to report a session it finds agent-launched (heartbeat reason `speaker_owner_override_detected`), so an `owner` inherited by a worker is visible. |
 | unset | Automatic detection, below. |
 
 ```bash
 GBRAIN_SESSION_AGENT=fleet-worker claude -p "$(render-brief task-42)"
 ```
 
-`GBRAIN_HOOKS=0` turns off every gbrain hook, context injection included;
+`GBRAIN_HOOKS=0` turns off every gbrain memory hook, context injection included (not the agent policy hook);
 `GBRAIN_SESSION_AGENT=off` turns off only saving.
 
 **Automatic detection.** With the variable unset, the hook treats a session
 as agent-launched when its harness process runs headless (`claude -p` or
 `--print`, `codex exec`) and another `claude` or `codex` process is one of
 its ancestors. Its claims are saved as agent `agent-launched`'s. A headless
-session you start yourself from a terminal is still yours. Detection reads the
+session you start yourself from a terminal is still yours, and so is a session
+a `claude remote-control` server hosts for you (a worker that session launches
+is still agent-launched). Detection reads the
 process table and can miss a launcher that detaches its workers, and it never
 fires for a launcher that is not itself claude or codex (a cron job, a script
 or a daemon running `claude -p`). For those the variable is the only signal,
 so set it in any launcher you control.
 
 The marker covers the Claude Code and Codex hook lanes and the facts they
-save. The OpenClaw context-engine lane and dream synthesis do not read it yet.
+save. The OpenClaw context engine marks a sub-agent session (session key
+`agent:<id>:subagent:<uuid>`) as agent `agent-launched`'s, since its user turns
+are the parent agent's brief. Dream synthesis reads the marker too and tells
+the model that the session's user turns are the agent's, never yours.
 
 The marker is a `<session>.speaker.json` file beside the session's corpus
-files, written before any of them. If it cannot be written, nothing from the
-session is saved (heartbeat reason `speaker_write_failed`); `off` records
-`capture_opt_out`. Agent claims are never promoted into your own takes by
+files, written before any of them; the first record is kept. If it cannot be
+written, nothing from the session is saved (heartbeat reason
+`speaker_write_failed`); `off` records `capture_opt_out`. A resumed session
+whose speaker differs from the record (you resuming a worker's session, or
+another agent label) keeps the record and reports `speaker_mismatch`. An
+agent's `claude -p --continue` in a session already saved as yours saves
+nothing and reports `speaker_mismatch`, so your earlier turns stay yours. Agent claims are never promoted into your own takes by
 the consolidate phase and are not linked to entity pages as your statements.
 
 Facts saved as yours before this marker existed can be re-attributed:

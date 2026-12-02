@@ -14,7 +14,7 @@ bin/
 # file in cwd; glob catches all of them.
 *.bun-build
 .gstack/*
-!.gstack/redact-allowlist
+!.gstack/generated.json
 !.gstack/pregate.json
 !.gstack/ship-policy.json
 !.gstack/ubicloud.json

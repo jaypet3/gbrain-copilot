@@ -25,8 +25,14 @@ import { readSqlTrace } from '../helpers/statement-counter.ts';
 import { seedPage } from '../helpers/keyword-paging-fixture.ts';
 
 const CLI = join(import.meta.dir, '../../src/cli.ts');
-/** Measured on v0.60.333.0 (after #7169) with no provider keys (keyword search): search 59, get 17, recall 35. */
-const BUDGET: Record<string, number> = { search: 65, get: 19, recall: 38 };
+/**
+ * Measured on v0.60.333.0 (after #7169) with no provider keys (keyword search): search 59, get 17, recall 35.
+ * search +1 (GST-4029): `search.long_page_unit` defaults to `section`, so a search with a non-conversation hit
+ * runs the one long-page size preflight that buys section delivery: selectLongPages' `SELECT p.id,
+ * char_length(...) AS chars, octet_length(...) AS bytes FROM pages p WHERE p.id = ANY($1)` (search/evidence-delivery.ts).
+ * Search hits carry no page size, so it cannot be skipped without one.
+ */
+const BUDGET: Record<string, number> = { search: 66, get: 19, recall: 38 };
 
 const run = process.env.DATABASE_URL ? describe : describe.skip;
 let home = '';
@@ -77,4 +83,15 @@ run('cold CLI read round trips on Postgres', () => {
       expect(measured.trips).toBeLessThanOrEqual(BUDGET[verb]!);
     }, 120_000);
   }
+
+  // GST-2762: every page holds both words, so the first page is short and the keyless any-word fill runs its lookup. A search whose all-words match is empty runs the same any-word retry from the main keyword arm, so with the fill asking only for the retry the two cost the same round trips.
+  test('the any-word fill costs no more round trips than the any-word retry it runs', async () => {
+    await coldRoundTrips(['search', 'quasar survey', '--json']);
+    const filled = await coldRoundTrips(['search', 'quasar survey', '--json']);
+    const retried = await coldRoundTrips(['search', 'quasar telescope', '--json']);
+    console.log(`[round-trips] search with the fill: ${filled.trips}, search with the retry only: ${retried.trips}`);
+    expect(filled.code, filled.stderr.slice(-2000)).toBe(0);
+    expect(retried.code, retried.stderr.slice(-2000)).toBe(0);
+    expect(filled.trips).toBeLessThanOrEqual(retried.trips);
+  }, 120_000);
 });

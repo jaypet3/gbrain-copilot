@@ -20,6 +20,8 @@ import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { serializePageToMarkdown } from '../src/core/markdown.ts';
+import { lintContent } from '../src/commands/lint.ts';
 import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
@@ -160,6 +162,10 @@ for (const kind of testBackends()) {
       expect(String(rows[0]!.source)).toContain('qm:' + ALICE_ID + '; slack:C0SCOPE/p1');
       const [page] = await engine.executeRaw<{ page_readers: string[] | null }>('SELECT page_readers FROM pages WHERE source_id = $1 AND slug = $2', [SCOPE_A, 'memory/scope']);
       expect(page!.page_readers).toBeNull();
+      // #9945: the scope page the first fact creates carries its capture time, so a content lint finds temporal provenance.
+      const created = await engine.readPageSnapshot('memory/scope', { sourceId: SCOPE_A });
+      expect(lintContent(serializePageToMarkdown(created!.page, created!.tags), 'memory/scope.md').map(i => i.rule)).not.toContain('missing-created');
+      expect(Date.now() - Date.parse(String(created!.page.frontmatter.captured_at))).toBeLessThan(600_000);
       const named = await call(bob, 'memory_recall', { query: 'launch Thursday', source_id: SCOPE_A });
       expect(named.isError).toBe(false);
       expect(named.text).toContain('canaryscopea');
@@ -271,25 +277,34 @@ for (const kind of testBackends()) {
       expect(out.structured!.status).toBe('committed');
       const [row] = await engine.executeRaw<{ authority: any }>('SELECT authority FROM persistence_requests WHERE request_id = $1::uuid', [out.structured!.request_id]);
       const authority = typeof row!.authority === 'string' ? JSON.parse(row!.authority) : row!.authority;
-      const original = engine.executeRaw;
       let removed = false;
-      engine.executeRaw = (async function (this: BrainEngine, ...args: Parameters<typeof engine.executeRaw>) {
-        if (!removed && /FROM oauth_clients WHERE client_id\s*=\s*\$1.*FOR SHARE/s.test(String(args[0]))) {
-          removed = true;
-          await original.call(this, 'UPDATE oauth_clients SET attest_sources = NULL WHERE client_id = $1', [clients.scopes!.id]);
-        }
-        return original.apply(this, args);
-      }) as typeof engine.executeRaw;
       const ROLLBACK = new Error('rollback');
       let outcome: Error | null = null;
-      try {
-        await engine.transaction(async tx => {
-          outcome = await refusal(authorizeWrite(tx as never, authority, 'remember', 'memory/scope', true));
-          throw ROLLBACK;
-        }).catch(e => { if (e !== ROLLBACK) throw e; });
-      } finally {
-        engine.executeRaw = original;
-      }
+      // The removal lands in the transaction just before the credential row is locked FOR SHARE (the typed
+      // shareLockWriteCredential member when the engine has it, else the raw statement), so the recheck must see it.
+      await engine.transaction(async tx => {
+        const lockMember = (tx as { shareLockWriteCredential?: (kind: string, id: string) => Promise<void> }).shareLockWriteCredential;
+        const rawOriginal = tx.executeRaw.bind(tx);
+        const raced = new Proxy(tx, {
+          get(target, key) {
+            if (key === 'shareLockWriteCredential' && typeof lockMember === 'function') return async (kind: string, id: string) => {
+              if (!removed && kind === 'oauth_client') { removed = true; await rawOriginal('UPDATE oauth_clients SET attest_sources = NULL WHERE client_id = $1', [clients.scopes!.id]); }
+              return lockMember.call(target, kind, id);
+            };
+            if (key === 'executeRaw') return async (...args: Parameters<typeof engine.executeRaw>) => {
+              if (!removed && /FROM oauth_clients WHERE client_id\s*=\s*\$1.*FOR SHARE/s.test(String(args[0]))) {
+                removed = true;
+                await rawOriginal('UPDATE oauth_clients SET attest_sources = NULL WHERE client_id = $1', [clients.scopes!.id]);
+              }
+              return rawOriginal(...args);
+            };
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        outcome = await refusal(authorizeWrite(raced as never, authority, 'remember', 'memory/scope', true));
+        throw ROLLBACK;
+      }).catch(e => { if (e !== ROLLBACK) throw e; });
       expect(removed).toBe(true);
       expect((outcome as (Error & { reason?: string }) | null)?.reason).toBe('source_not_attested');
       const [still] = await engine.executeRaw<{ attest_sources: string[] | null }>('SELECT attest_sources FROM oauth_clients WHERE client_id = $1', [clients.scopes!.id]);
@@ -301,6 +316,15 @@ for (const kind of testBackends()) {
       expect(refused?.message).toContain('cannot be its write source');
       const [row] = await engine.executeRaw<{ source_id: string }>('SELECT source_id FROM oauth_clients WHERE client_id = $1', [clients.scopes!.id]);
       expect(row!.source_id).toBe(HOME);
+    }, 60_000);
+
+    test('a scope-writing credential never reads the sources it names as the person: --attest-read person is refused', async () => {
+      const scopes = { kind: 'client' as const, id: clients.scopes!.id };
+      expect((await refusal(bindCredential(engine, scopes, { attestRead: 'person' })))?.message).toContain('never as the person');
+      const [row] = await engine.executeRaw<{ attest_read: string | null }>('SELECT attest_read FROM oauth_clients WHERE client_id = $1', [clients.scopes!.id]);
+      expect(row!.attest_read).toBeNull();
+      expect((await bindCredential(engine, scopes, { attestRead: 'scope' })).attest_read).toBe('scope');
+      expect((await bindCredential(engine, scopes, { attestRead: null })).attest_read).toBeNull();
     }, 60_000);
 
     test('a squatted scope page takes no scope write; no other remote writer may write memory/scope', async () => {
@@ -352,6 +376,14 @@ for (const kind of testBackends()) {
       expect(await federated()).not.toContain(SCOPE_A);
       expect((await markedScopeSources(engine, [SCOPE_A])).has(SCOPE_A)).toBe(true);
       expect((await refusal(rescopeClientGrant(engine, clients.scopes!.id, { privatePages: 'granted_sources' }, { actor: 'test' })))?.message).toContain('private-pages');
+      // Value: protects=a scope (attest-sources) credential cannot take the private-facts grant; fails_when=the privateFacts attest guard in assertScopeSourceGrant is dropped; why_new=only private-pages was asserted; seam=none; no_claim=the reverse order (attest after grant) in applyAttestSources
+      expect((await refusal(rescopeClientGrant(engine, clients.scopes!.id, { privateFacts: 'granted_sources' }, { actor: 'test' })))?.message).toContain('private-facts grant');
+      // Value: protects=applyAttestSources refuses scope sources for a credential holding the private-facts grant, writing nothing; fails_when=the privateFacts guard in applyAttestSources is dropped; why_new=only the grant-after-attest order was asserted; seam=none; no_claim=the token path (client fixture only)
+      await engine.executeRaw(`UPDATE oauth_clients SET private_facts = 'granted_sources' WHERE client_id = $1`, [clients.plain!.id]);
+      expect((await refusal(bindCredential(engine, { kind: 'client', id: clients.plain!.id }, { attestActor: 'qm', attestOps: MEMORY_OPS, attestSources: [SCOPE_A] })))?.message).toContain('holds the private-facts grant, so it cannot list scope sources');
+      const [plainRow] = await engine.executeRaw<{ attest_sources: string[] | null }>('SELECT attest_sources FROM oauth_clients WHERE client_id = $1', [clients.plain!.id]);
+      expect(plainRow!.attest_sources ?? []).toEqual([]);
+      await engine.executeRaw(`UPDATE oauth_clients SET private_facts = 'none' WHERE client_id = $1`, [clients.plain!.id]);
       await engine.executeRaw(`UPDATE oauth_clients SET deleted_at = now() WHERE client_id = $1`, [clients.scopes!.id]);
       expect((await refusal(rescopeClientGrant(engine, clients.plain!.id, { federatedRead: [SHARED, SCOPE_A] }, { actor: 'test' })))?.message).toContain('QM scope source');
       await engine.executeRaw(`UPDATE oauth_clients SET deleted_at = NULL WHERE client_id = $1`, [clients.scopes!.id]);

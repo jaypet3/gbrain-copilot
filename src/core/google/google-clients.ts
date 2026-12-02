@@ -48,6 +48,9 @@ const PEOPLE_BASE = 'https://people.googleapis.com/v1';
 
 const PAGINATION_CAP = 500;
 
+/** A paginated listing's bounds: `onCutShort` runs when a `partialOk` listing stops at `maxPages` with pages left. */
+export interface GmailListOptions { signal?: AbortSignal; maxPages?: number; partialOk?: boolean; onCutShort?: () => void }
+
 /** Retry budget for a 401 needing a token refresh-and-retry. */
 const DEFAULT_RETRIES = 2;
 
@@ -171,6 +174,12 @@ export class GoogleApiClient {
         if (expired) throw new GoogleCursorExpiredError(res.status, url);
         throw new GoogleSyncTokenRejectedError(url, body.error?.message ?? 'no detail');
       }
+      // #8906: a connections pageToken Google no longer honors (a re-list resumed from its checkpoint).
+      if (res.status === 400 && apiHint === 'people') {
+        const u = new URL(url);
+        const pageTokenRejected = /page[ _]?token/i.test(`${body.error?.message ?? ''} ${JSON.stringify(body.error?.details ?? [])}`);
+        if (u.pathname.endsWith('/people/me/connections') && u.searchParams.get('pageToken') && pageTokenRejected) throw new GoogleCursorExpiredError(res.status, url);
+      }
       throw new CredentialError('upstream', `: HTTP ${res.status} on ${apiHint} (${body.error?.message ?? 'no detail'})`);
     }
     throw new CredentialError('upstream', `: unreachable ${apiHint}`);
@@ -182,13 +191,14 @@ export class GoogleApiClient {
    * treat a truncated list as complete), or returns the partial batch when
    * `partialOk` is set (callers with their own resume cursor — the Gmail
    * backfill — make forward progress from whatever landed instead of
-   * wedging forever on a >cap window).
+   * wedging forever on a >cap window), calling `onCutShort` first so the
+   * caller can tell a partial batch from a complete one.
    */
   async drainPages<T>(
     build: (pageToken: string | null) => string,
     pick: (body: Record<string, unknown>) => { items: T[]; nextPageToken: string | null },
     apiHint: ApiHint,
-    opts: { signal?: AbortSignal; maxPages?: number; partialOk?: boolean } = {},
+    opts: GmailListOptions = {},
   ): Promise<T[]> {
     const out: T[] = [];
     let pageToken: string | null = null;
@@ -200,7 +210,10 @@ export class GoogleApiClient {
       if (!nextPageToken) return out;
       pageToken = nextPageToken;
     }
-    if (opts.partialOk) return out;
+    if (opts.partialOk) {
+      opts.onCutShort?.();
+      return out;
+    }
     throw new CredentialError('upstream', `: pagination cap (${cap}) hit on ${apiHint}`);
   }
 }
@@ -352,7 +365,10 @@ export function extractBody(part: RawGmailPart | undefined): { text: string; isH
       continue;
     }
     if (p.mimeType === 'text/plain' && p.body?.data) {
-      return { text: decodeB64Url(p.body.data), isHtml: false };
+      const plain = decodeB64Url(p.body.data);
+      // A text/plain part that is itself an HTML document is markup: flag it so
+      // the caller strips it instead of storing raw tags and CSS as the body.
+      return { text: plain, isHtml: /^\s*(<!doctype\s|<html[\s>]|<head[\s>])/i.test(plain) };
     }
     if (p.mimeType === 'text/html' && p.body?.data && html === null) {
       html = decodeB64Url(p.body.data);
@@ -405,6 +421,9 @@ export function extractCalendarMethod(part: RawGmailPart | undefined): string | 
 }
 
 export class GmailClient extends GoogleApiClient {
+  /** history.list is available: the sweep follows the change feed (gbrainio-gmail.ts has none). */
+  readonly supportsHistory: boolean = true;
+
   async getProfile(opts: { signal?: AbortSignal } = {}): Promise<{ emailAddress: string; historyId: string }> {
     return this.fetchJSON(`${GMAIL_BASE}/users/me/profile`, 'gmail', opts);
   }
@@ -416,10 +435,7 @@ export class GmailClient extends GoogleApiClient {
   }
 
   /** Message ids matching a Gmail search query (includes SENT; excludes SPAM/TRASH). */
-  async listMessageIds(
-    q: string,
-    opts: { signal?: AbortSignal; maxPages?: number; partialOk?: boolean } = {},
-  ): Promise<Array<{ id: string; threadId: string }>> {
+  async listMessageIds(q: string, opts: GmailListOptions = {}): Promise<Array<{ id: string; threadId: string }>> {
     return this.drainPages(
       (t) =>
         `${GMAIL_BASE}/users/me/messages?maxResults=100&q=${encodeURIComponent(q)}${t ? `&pageToken=${encodeURIComponent(t)}` : ''}`,
@@ -712,12 +728,14 @@ export class CalendarClient extends GoogleApiClient {
 
 // ── People (Contacts) ────────────────────────────────────────────────────────
 
+interface RawFieldMetadata { primary?: boolean; source?: { type?: string } }
+
 interface RawPerson {
   resourceName: string;
   etag?: string;
   names?: Array<{ displayName?: string; metadata?: { primary?: boolean } }>;
-  emailAddresses?: Array<{ value?: string }>;
-  phoneNumbers?: Array<{ value?: string; canonicalForm?: string }>;
+  emailAddresses?: Array<{ value?: string; metadata?: RawFieldMetadata }>;
+  phoneNumbers?: Array<{ value?: string; canonicalForm?: string; metadata?: RawFieldMetadata }>;
   organizations?: Array<{ name?: string; title?: string; metadata?: { primary?: boolean } }>;
   memberships?: Array<{ contactGroupMembership?: { contactGroupResourceName?: string } }>;
   metadata?: { deleted?: boolean };
@@ -734,9 +752,12 @@ interface RawContactGroup {
  * #6324: the People field mask every contacts request carries. A syncToken is
  * only valid for requests with the parameters that minted it, so the sweep
  * records this string next to the token (`contacts_person_fields`) and
- * re-lists when it changes. Change it here and nowhere else.
+ * re-lists when it changes. Change it here and nowhere else. #10246: `metadata`
+ * is what carries `deleted: true` on a delta's tombstone (a deleted or
+ * merged-away contact); without it the API sends a bare {resourceName, etag}
+ * and the page is never retired.
  */
-export const CONTACT_PERSON_FIELDS = 'names,emailAddresses,organizations,phoneNumbers,memberships';
+export const CONTACT_PERSON_FIELDS = 'names,emailAddresses,organizations,phoneNumbers,memberships,metadata';
 
 /** Google's built-in groups (`contactGroups/myContacts`, `starred`, …) say nothing a page should carry. */
 const SYSTEM_CONTACT_GROUPS = new Set(
@@ -746,6 +767,30 @@ const SYSTEM_CONTACT_GROUPS = new Set(
 /** Bounded directory walk: 1000 groups a page, ten pages; past that the result is explicitly incomplete. */
 const CONTACT_GROUP_PAGES = 10;
 
+/** People API sources of the account a card is linked to (READ_SOURCE_TYPE_PROFILE), not values written on the card. */
+const LINKED_PROFILE_SOURCES = new Set(['ACCOUNT', 'PROFILE', 'DOMAIN_PROFILE']);
+
+/**
+ * #10556: a card linked to a Google account also lists every value on that account (in a Workspace domain, the
+ * account's primary address, its aliases and its directory phone), so a card whose old address became an alias on
+ * someone else's account claimed that person's addresses and phone. A contact keeps the values on its own card (an
+ * entry with no source is the card's). A card with no address of its own keeps the linked account's primary address
+ * (else its first), and one left with neither an address nor a phone keeps the account's primary phone, so it stays
+ * matchable.
+ */
+function cardValues(p: RawPerson): { emails: string[]; phones: string[] } {
+  const pick = <T extends { metadata?: RawFieldMetadata }>(entries: T[] | undefined, value: (e: T) => string, valid: (v: string) => boolean) => {
+    const all = (entries ?? []).filter((e) => valid(value(e)));
+    const card = [...new Set(all.filter((e) => !LINKED_PROFILE_SOURCES.has(e.metadata?.source?.type ?? '')).map(value))];
+    const fallback = all.find((e) => e.metadata?.primary) ?? all[0];
+    return { card, fallback: fallback ? [value(fallback)] : [] };
+  };
+  const emails = pick(p.emailAddresses, (e) => (e.value ?? '').trim().toLowerCase(), (v) => v.includes('@'));
+  const phones = pick(p.phoneNumbers, (n) => (n.canonicalForm ?? n.value ?? '').trim(), (v) => v.length > 0);
+  const kept = emails.card.length > 0 ? emails.card : emails.fallback;
+  return { emails: kept, phones: phones.card.length > 0 || kept.length > 0 ? phones.card : phones.fallback };
+}
+
 function contactData(p: RawPerson): ContactData {
   const primaryName = p.names?.find((n) => n.metadata?.primary) ?? p.names?.[0];
   const primaryOrg = p.organizations?.find((o) => o.metadata?.primary) ?? p.organizations?.[0];
@@ -753,12 +798,7 @@ function contactData(p: RawPerson): ContactData {
     resourceName: p.resourceName,
     ...(p.etag ? { etag: p.etag } : {}),
     displayName: primaryName?.displayName ?? null,
-    emails: (p.emailAddresses ?? [])
-      .map((e) => (e.value ?? '').trim().toLowerCase())
-      .filter((e) => e.includes('@')),
-    phones: [...new Set((p.phoneNumbers ?? [])
-      .map((n) => (n.canonicalForm ?? n.value ?? '').trim())
-      .filter((n) => n.length > 0))],
+    ...cardValues(p),
     organization: primaryOrg?.name ?? null,
     title: primaryOrg?.title ?? null,
     groups: [...new Set((p.memberships ?? [])
@@ -769,6 +809,13 @@ function contactData(p: RawPerson): ContactData {
   };
 }
 
+function connectionsUrl(syncToken: string | null | undefined, pageToken: string | null): string {
+  const params = new URLSearchParams({ personFields: CONTACT_PERSON_FIELDS, pageSize: '200', requestSyncToken: 'true' });
+  if (syncToken) params.set('syncToken', syncToken);
+  if (pageToken) params.set('pageToken', pageToken);
+  return `${PEOPLE_BASE}/people/me/connections?${params.toString()}`;
+}
+
 export class PeopleClient extends GoogleApiClient {
   /** Incremental with syncToken; full otherwise. 410 → GoogleCursorExpiredError. */
   async listConnections(opts: {
@@ -777,16 +824,7 @@ export class PeopleClient extends GoogleApiClient {
   }): Promise<{ contacts: ContactData[]; nextSyncToken: string | null }> {
     let nextSyncToken: string | null = null;
     const raw = await this.drainPages<RawPerson>(
-      (t) => {
-        const params = new URLSearchParams({
-          personFields: CONTACT_PERSON_FIELDS,
-          pageSize: '200',
-          requestSyncToken: 'true',
-        });
-        if (opts.syncToken) params.set('syncToken', opts.syncToken);
-        if (t) params.set('pageToken', t);
-        return `${PEOPLE_BASE}/people/me/connections?${params.toString()}`;
-      },
+      (t) => connectionsUrl(opts.syncToken, t),
       (body) => {
         if (typeof body.nextSyncToken === 'string') nextSyncToken = body.nextSyncToken;
         return {
@@ -798,6 +836,21 @@ export class PeopleClient extends GoogleApiClient {
       opts,
     );
     return { contacts: raw.map(contactData), nextSyncToken };
+  }
+
+  /**
+   * #8906: one page of a full list, so a re-list can checkpoint between pages.
+   * `nextSyncToken` arrives only on the last page; a stale `pageToken` (400 or
+   * 410) is a GoogleCursorExpiredError.
+   */
+  async listConnectionsPage(pageToken: string | null, opts: { signal?: AbortSignal } = {}):
+    Promise<{ contacts: ContactData[]; nextPageToken: string | null; nextSyncToken: string | null }> {
+    const body = await this.fetchJSON<Record<string, unknown>>(connectionsUrl(null, pageToken), 'people', opts);
+    return {
+      contacts: ((body.connections as RawPerson[] | undefined) ?? []).map(contactData),
+      nextPageToken: (body.nextPageToken as string | undefined) ?? null,
+      nextSyncToken: typeof body.nextSyncToken === 'string' ? body.nextSyncToken : null,
+    };
   }
 
   /**
@@ -845,3 +898,8 @@ export class PeopleClient extends GoogleApiClient {
     return { names, complete: !morePages };
   }
 }
+
+/** What the Gmail sweep reads: the Gmail API client, or a reader such as GbrainioGmailReader with no change feed. */
+export type GmailReader = Pick<GmailClient, 'getProfile' | 'getLabels' | 'listMessageIds' | 'listHistoryThreadIds' | 'getThread'> & {
+  readonly supportsHistory: boolean;
+};

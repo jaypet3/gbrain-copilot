@@ -18,7 +18,9 @@ import { GRANT_PROFILES } from '../core/grants/model.ts';
 import { publicHarnessMetadata } from '../core/harness/registry.ts';
 import { mcpAdministrationGuidance } from '../mcp/capabilities.ts';
 import { AGENT_LABEL_HEADER } from '../core/persistence/attribution.ts';
+import { GBRAIN_CLIENT_HEADER } from '../mcp/result-rows.ts';
 import { VERSION } from '../version.ts';
+import { DEFAULT_BRANCH, GITHUB_URL } from '../core/repo-coordinates.ts';
 import type { ServeHttpContext } from './serve-http.ts';
 
 /**
@@ -130,7 +132,7 @@ export function mountOAuth(app: Express, ctx: ServeHttpContext): void {
     origin: resolveCorsOrigin(corsAllowlistOAuth),
     credentials: false,
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', AGENT_LABEL_HEADER],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', AGENT_LABEL_HEADER, GBRAIN_CLIENT_HEADER],
   };
   app.use('/mcp', cors(corsOAuthOptions));
   app.use('/authorize', cors(corsOAuthOptions));
@@ -221,7 +223,7 @@ export function mountOAuth(app: Express, ctx: ServeHttpContext): void {
   app.use(authRouter);
   app.get('/.well-known/gbrain', (_req, res) => {
     res.json({ version: VERSION, protocol: 'mcp', endpoint: mcpResourceUrl.toString(), profiles: GRANT_PROFILES,
-      adapters: publicHarnessMetadata(), administration: mcpAdministrationGuidance(mcpResourceUrl.toString()), documentation: 'https://github.com/garrytan/gbrain/blob/master/docs/mcp/README.md' });
+      adapters: publicHarnessMetadata(), administration: mcpAdministrationGuidance(mcpResourceUrl.toString()), documentation: `${GITHUB_URL}/blob/${DEFAULT_BRANCH}/docs/mcp/README.md` });
   });
 }
 
@@ -329,8 +331,9 @@ export function mountOwnerLoginLinks(app: Express, ctx: ServeHttpContext): void 
 </style></head><body><div class="box">
 <div class="logo">GBrain</div>
 <div class="msg">⚠️ This admin link has expired, was already used, or the server has restarted.</div>
-<div class="hint"><b>Ask the server administrator or the harness hosting this server for a fresh link:</b>
-<div class="prompt">Run gbrain mcp admin login-link --url ${mcpResourceUrl.toString().replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))} using the protected owner credential. If connecting OAuth, restart authorization in the native client and include its new --oauth-request ID.</div>
+<div class="hint"><b>If this is your brain, run this in your own terminal on the computer that runs it, then open the new link in this browser (never in a chat with an assistant):</b>
+<div class="prompt">gbrain mcp admin login-link --url &#39;${mcpResourceUrl.toString().replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))}&#39; --admin-token-file ~/.gbrain/serve/admin-token</div>
+If a connector is waiting, restart it from its Add step first and add its new --oauth-request ID. If someone else runs the brain host, ask them for the link.
 </div></div></body></html>`);
       return;
     }

@@ -368,7 +368,7 @@ describe('blocked_secrets guidance — runnable from outside the source dir', ()
     expect(err).toContain(`(it appends to ${quotedAllowlist})`);
     expect(err).toContain(`  gbrain sources push --path ${quotedDir} --allow-unverified-remote`);
     expect(err).toContain('Remove a real credential from the file (and rotate it) first. Allowlist only a reviewed false positive');
-    expect(err).toContain('Docs: https://github.com/garrytan/gbrain/blob/master/docs/guides/write-refusals.md#secret-scan-refusals-and-redaction');
+    expect(err).toContain('Docs: https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/write-refusals.md#secret-scan-refusals-and-redaction');
 
     const json = await inDir(root, () => runPushCli(untouchableEngine, ['--path', name, '--allow-unverified-remote', '--json']));
     expect(json.exitCode).toBe(5);
@@ -380,7 +380,7 @@ describe('blocked_secrets guidance — runnable from outside the source dir', ()
     expect(f.allowlistPath).toBe(join(spaced, SCAN_ALLOW_FILENAME));
     expect(f.retryCommand).toBe(`gbrain sources push --path ${quotedDir} --allow-unverified-remote`);
     expect(err).toContain(`fingerprint: ${f.fingerprint}`);
-    expect(f.docs).toBe('https://github.com/garrytan/gbrain/blob/master/docs/guides/write-refusals.md#secret-scan-refusals-and-redaction');
+    expect(f.docs).toBe('https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/write-refusals.md#secret-scan-refusals-and-redaction');
 
     const appended = spawnSync('bash', ['-c', allowCommand], { cwd: tmpdir(), encoding: 'utf-8' });
     expect(appended.status).toBe(0);

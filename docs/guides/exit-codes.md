@@ -21,6 +21,8 @@ the exit code first, then reads the JSON document (`--json`) for the details:
 | 14 | `bootstrap_cleanup_pending`: `gbrain bootstrap harness` (or `--status`) wired and verified the harness, but earlier shared-skills enrollments or carried token ids are not cleaned up yet | the harness result with `status: "cleanup_pending"`, a per-id `cleanup` list and `fix` | follow `fix.next`: `run` re-runs the same command; `tell_user_to_run` relays the owner's revoke or restore step, then re-run ([cleanup pending](bootstrap.md#cleanup-pending)) |
 | 15 | `gbrain get --as-of`: no edition in force on that date | the result with `valid_time` | read `status` and `why`; quote nothing as in force ([valid time](page-history.md#valid-time)) |
 | 16 | `host_upgrade_required`: the host is too old to read by date; nothing printed | error envelope | relay `gbrain upgrade` on the brain host ([details](page-history.md#host_upgrade_required)) |
+| 17 | `doctor_alert_act`: `gbrain doctor --alert` found a page-class check that needs someone now (database, writes, migrations, builds, sync or maintenance stalls, corrupt rows, schema exposure, paid-loop breaker) | the doctor report; `alert.level: "act"`, `alert.items` with each check's `fix` | follow each item's `fix.next` ([doctor alert](troubleshooting.md#doctor-alert-act)) |
+| 18 | `doctor_alert_unknown`: `gbrain doctor --alert` found nothing to act on, but at least one page-class check did not run fresh (budget, error, last known result, tier) | the doctor report; `alert.level: "unknown"`, `alert.unknown` naming each check, its budget and a `fix`, and `alert.consecutive_unknown` | run each `fix`; an agent cron pages only from the second unknown run in a row ([doctor alert](troubleshooting.md#doctor-alert-unknown)) |
 | 69 | `gbrain serve` exited on its own after its persistence consumer reported `restart_required` for `GBRAIN_SERVE_RESTART_REQUIRED_EXIT_SECONDS` (`serve_unhealthy_exit`; opt-in) | `[gbrain serve] error code=serve_unhealthy_exit` line on stderr | nothing: the supervisor (the installed service restarts on failure) starts a fresh serve; if it repeats, follow [the unhealthy exit](../ENGINES.md#serve-unhealthy-exit) |
 | 75 | another runner holds the migration lock, or an engine graduation owns the brain (`graduation_in_progress`) | error envelope | wait for the other runner, then retry |
 | 124 | the command's own deadline elapsed | error envelope | inspect what is still running (the message names the status command) |
@@ -31,6 +33,22 @@ coarse so shell scripts can branch on it.
 
 Under contract v1, `gbrain mcp expose` and `gbrain google` exit 2 when they
 need the user's confirmation (documented legacy; changing it is a v2 item).
+
+## The one-line installer
+
+`scripts/install.sh` is a shell script, not a gbrain command, so its own failures use codes outside the table above. With `--json` each prints one document with `code`, `message`, `fix`, `child_exit` (the gbrain child's exit, or null) and `child` (for 25 and 26, the init or setup child's own JSON, which names its specific fix; else null).
+
+| Exit | `code` | What the agent does |
+|---|---|---|
+| 20 | `unsupported_platform` | install with Bun instead (`bun install -g github:jaypetez/gbrain-copilot#main`) |
+| 21 | `download_failed` | check the network, run it again |
+| 22 | `provenance_unavailable`: the attestation API could not be read (rate limit, network) | set `GH_TOKEN` or wait an hour, run it again |
+| 23 | `provenance_failed` or `version_mismatch`: the download is not the attested release | do not retry; tell the user and report it |
+| 24 | `prefix_not_writable` | pass `--prefix` with a directory the user owns |
+| 25 | `init_failed` | relay the message; `fix` is the init command to run |
+| 26 | `setup_failed` | relay the message; `fix` is the setup command that failed, for the same harness |
+
+A gbrain child's code from the table above (2, 3, 10, 13, 14, 75) passes through unchanged, with the child's JSON as `child`: act on it as that row says.
 
 The per-command exit changes that came with contract v1 (v0.60.46.0) are in
 the [CHANGELOG](../../CHANGELOG.md#exit-code-changes-by-command).

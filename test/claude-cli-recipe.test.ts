@@ -117,8 +117,8 @@ describe('claude-cli recipe registration', () => {
   test('recipe aliases map short names to canonical model ids', async () => {
     const { getRecipe } = await import('../src/core/ai/recipes/index.ts');
     const recipe = getRecipe('claude-cli');
-    expect(recipe!.aliases!['sonnet']).toBe('claude-sonnet-4-6');
-    expect(recipe!.aliases!['haiku']).toBe('claude-haiku-4-5-20251001');
+    expect(recipe!.aliases!['sonnet']).toBe('claude-sonnet-5-5');
+    expect(recipe!.aliases!['haiku']).toBe('claude-haiku-5-5');
   });
 });
 
@@ -766,8 +766,9 @@ describe('claude-cli LanguageModel — context isolation', () => {
       const cwd = fs.readFileSync(cwdLog, 'utf8').trim();
 
       expect(argv).toContain('--print');
-      expect(argv).toContain('--output-format');
-      expect(argv).toContain('json');
+      expect(argv[argv.indexOf('--input-format') + 1]).toBe('stream-json');
+      expect(argv[argv.indexOf('--output-format') + 1]).toBe('stream-json');
+      expect(argv).toContain('--verbose');
       expect(argv).toContain('--disable-slash-commands');
       // Agent-isolation hardening: no built-in tools, no inherited MCP servers.
       expect(argv).toContain('--tools');

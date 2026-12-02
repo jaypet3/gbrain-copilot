@@ -270,6 +270,9 @@ export interface MinionWorkerOpts {
   longJobNames?: readonly string[];
   /** #7242: slots kept free of long jobs when concurrency >= 2 (at least one slot still takes long jobs). Default 1; 0 disables. */
   shortJobReservedSlots?: number;
+  /** GST-2529: how long a watchdog-marked job waits before this worker stops claiming to drain and run it alone. Default 60000.
+   *  The worker looks for such a job at most every 5 s and otherwise claims in plain priority order. */
+  watchdogSuspectWaitMs?: number;
 }
 
 // --- Job Context (passed to handlers) ---
@@ -283,6 +286,8 @@ export interface MinionJobContext {
   /** Set by runWithJobSpend for a spend-authorized job: its group record and meter key. */
   spend?: JobSpendContext;
   attempts_made: number;
+  /** The job row's idempotency key (null when it was queued without one); ingest_capture records an applied capture under it (GST-1856). */
+  idempotency_key: string | null;
   /** AbortSignal for cooperative cancellation (fires on timeout, cancel, pause, or lock loss). */
   signal: AbortSignal;
   /** Absolute wall-clock deadline (epoch ms) from the claim-time `timeout_at` stamp,
@@ -841,17 +846,49 @@ export interface SubagentResult {
 }
 
 /**
- * GST-359 C2: the attested actor an agent job belongs to. submit_agent stores it in the accepted grant
- * (`submission_authority.grant.actor`); every owner-fenced job read and cancel also matches it, so behind one attest
- * client a job is visible only to the person it was submitted for, and a job without one only to unattested calls.
+ * GST-359 C2: the attested actor an agent job belongs to, then its audience (GBRA-231). submit_agent stores one of them in
+ * the accepted grant (`submission_authority.grant.actor` or `.actingFor`); every owner-fenced job read and cancel also
+ * matches both, so behind one client a job is visible only to the person or audience it was submitted for, and a job
+ * with neither only to calls asserting neither.
  */
-export type JobActor = readonly [string, string, string];
+export type JobActor = readonly [string, string, string, string];
 
-/** The actor of a caller without an attested one. */
-export const NO_JOB_ACTOR: JobActor = ['', '', ''];
+/** The actor of a caller without an attested actor or an audience. */
+export const NO_JOB_ACTOR: JobActor = ['', '', '', ''];
 
-/** SQL: the job's accepted actor equals the three parameters starting at `$first`. `alias` is a code-provided table alias. */
+/** An audience as jobActorSql compares it: its distinct entries sorted and joined by commas ('' for none). */
+export function jobAudienceKey(audience: readonly string[] | null | undefined): string {
+  return [...new Set(audience ?? [])].sort().join(',');
+}
+
+/** SQL: the job's accepted actor and audience equal the four parameters starting at `$first`. `alias` is a code-provided table alias. */
 export function jobActorSql(first: number, alias?: string): string {
-  const actor = `${alias ? alias + '.' : ''}submission_authority->'grant'->'actor'`;
-  return ['system', 'external_id', 'member'].map((key, i) => `COALESCE(${actor}->>'${key}', '') = $${first + i}::text`).join(' AND ');
+  const grant = `${alias ? alias + '.' : ''}submission_authority->'grant'`;
+  const actingFor = `${grant}->'actingFor'`;
+  const audience = `COALESCE(CASE WHEN jsonb_typeof(${actingFor}) = 'array' THEN (SELECT string_agg(DISTINCT e COLLATE "C", ',' ORDER BY e COLLATE "C") FROM jsonb_array_elements_text(${actingFor}) e) WHEN ${actingFor} IS NOT NULL THEN '!' END, '') = $${first + 3}::text`;
+  return [...['system', 'external_id', 'member'].map((key, i) => `COALESCE(${grant}->'actor'->>'${key}', '') = $${first + i}::text`), audience].join(' AND ');
+}
+
+/**
+ * GST-4010: the remote caller a fenced job read or control matches (ops/jobs.ts agentOwnerFence). `principal` is the
+ * verifier-derived credential every remote submission records as submission_authority.principal; `clientId` matches the
+ * `__owner_client_id` stamp of agent rows queued before submission authority existed; `actor` is jobActorSql's.
+ */
+export interface JobOwner { principal: { kind: string; id: string } | null; clientId: string | null; actor: JobActor }
+
+/**
+ * SQL: the job belongs to the JobOwner in the seven parameters starting at `$first` (jobOwnerParams). A job with a
+ * recorded principal matches on that principal only, so caller-visible data can never claim a remote job; a job with
+ * none (local or pre-authority rows) matches only its `__owner_client_id` stamp. Either way its actor and audience must
+ * equal the caller's. `alias` is a code-provided table alias.
+ */
+export function jobOwnedSql(first: number, alias?: string): string {
+  const t = alias ? `${alias}.` : '';
+  const principal = `${t}submission_authority->'principal'`;
+  return `((${principal}->>'kind' = $${first}::text AND ${principal}->>'id' = $${first + 1}::text)
+      OR (${principal} IS NULL AND ${t}data->>'__owner_client_id' = $${first + 2}::text)) AND ${jobActorSql(first + 3, alias)}`;
+}
+
+export function jobOwnerParams(owner: JobOwner): unknown[] {
+  return [owner.principal?.kind ?? null, owner.principal?.id ?? null, owner.clientId, ...owner.actor];
 }

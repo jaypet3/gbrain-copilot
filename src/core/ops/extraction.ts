@@ -21,6 +21,7 @@ import { withoutBody } from '../page-body/page-shape.ts';
 import type { Page } from '../types.ts';
 import { submitPageMutation } from '../persistence/page-mutations.ts';
 import { withPublicationGuard } from '../persistence/publication-guard.ts';
+import { remoteTargetHidden } from '../persistence/page-visibility.ts';
 
 // ---------------------------------------------------------------------------
 // Extraction quarantine lane (issue #160)
@@ -85,6 +86,8 @@ const extract_entities: Operation = {
     const { extractEntities, enrichEntities } = await import('../enrichment-service.ts');
     const found = extractEntities(text);
     const capped = found.slice(0, MAX_EXTRACT_ENTITIES);
+    // GBRA-431: a source page the remote caller cannot read is treated exactly as a missing one (no backlink to it).
+    const sourceHidden = await remoteTargetHidden(ctx.engine, ctx.remote, ctx.sourceId || 'default', p.source_slug as string);
     const results = await enrichEntities(
       ctx.engine,
       capped.map((e) => ({ entityName: e.name, entityType: e.type, context: e.context, sourceSlug: p.source_slug as string })),
@@ -92,6 +95,7 @@ const extract_entities: Operation = {
         trusted,
         ...(ctx.sourceId ? { sourceId: ctx.sourceId } : {}),
         ctx,
+        sourceHidden,
         // Pure local DB writes — no external API call to pace, so the
         // system-load capacity gate would only stall the caller.
         throttle: false,
@@ -182,8 +186,12 @@ const extraction_pending: Operation = {
 const PENDING_LISTS = ['pending', 'unattributed', 'possible_duplicates'] as const;
 
 function parseInclude(raw: unknown): Set<string> {
-  const given = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
-  if (!given) return new Set(['pending', 'unattributed']);
+  if (raw === undefined || raw === null) return new Set(['pending', 'unattributed']);
+  if (!Array.isArray(raw) && typeof raw !== 'string') {
+    throw opError('invalid_params', 'extraction_pending: include must be a string or an array of strings.',
+      `Nothing was read. Pass include as any of ${PENDING_LISTS.join(', ')}, or omit it for the defaults.`);
+  }
+  const given = Array.isArray(raw) ? raw : raw.split(',');
   const wanted = new Set(given.map(v => String(v).trim()).filter(Boolean));
   const unknown = [...wanted].filter(v => !(PENDING_LISTS as readonly string[]).includes(v));
   if (unknown.length) {

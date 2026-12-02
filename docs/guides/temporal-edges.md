@@ -82,6 +82,12 @@ the page states:
   Re-run `add_link` with `valid_until` to record that a relationship ended. On a
   managed brain the edge and its dates are a row of the from page's `## Links` table
   (`<!--- gbrain:links:begin -->`); editing or deleting that row edits or removes the edge.
+  Each row (target, type, source) keeps its own dates: if a rewrite drops the section,
+  the next `add_link` puts every kept row back with its own dates, and `remove_link`
+  with a `link_source` removes that row's dates only. Dates stored before rows kept
+  their source have none; when such dates sit on a target and type with several rows and the section
+  is gone, `add_link` and `remove_link` refuse `link_dates_unattributed` and ask you to
+  add the section back with `edit_page`, one row per source with its own dates.
 
 Dated evidence beats undated evidence from any page: a closure on a person's timeline
 ends the relationship even if the company page still lists them under `key_people`.
@@ -230,7 +236,7 @@ inferred end, whether its date is earlier or later.
 
 | Setting | Default |
 |---|---|
-| `dream.edge_contradictions.mode` | `apply` for certified models (`claude-haiku-4-5`, the utility default, plus `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-1`, `gpt-6.1-sol`); `propose` for any other chat model; `off` without one |
+| `dream.edge_contradictions.mode` | `apply` for certified models (`claude-haiku-4-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-1`, `gpt-6.1-sol`); `propose` for any other chat model, including the utility default `claude-haiku-5-5`; `off` without one |
 | `models.dream.edge_contradictions` | utility tier |
 | `dream.edge_contradictions.max_subjects` | 200 per cycle |
 | `dream.edge_contradictions.max_usd` | $1.00 per cycle |

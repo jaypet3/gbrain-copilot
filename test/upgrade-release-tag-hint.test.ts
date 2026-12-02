@@ -30,24 +30,25 @@ const TAGS = ['aaa\trefs/tags/v0.60.200.0', 'bbb\trefs/tags/v0.60.213.0', 'ccc\t
 describe('#6662 reinstall hint', () => {
   test('the tag probe runs before the removal, and the removal still precedes the add (#5034)', () => {
     const cmd = bunReinstallCommand('#v0.60.204.0');
-    expect(cmd).toBe('git ls-remote --exit-code --tags https://github.com/jaypetez/gbrain-copilot refs/tags/v0.60.204.0 && bun remove -g gbrain && bun add -g github:jaypetez/gbrain-copilot#v0.60.204.0');
+    expect(cmd).toBe('git ls-remote --exit-code --tags https://github.com/jaypetez/gbrain-copilot refs/tags/v0.60.204.0 && bun remove -g gbrain && bun add -g --backend=copyfile github:jaypetez/gbrain-copilot#v0.60.204.0');
     expect(cmd.indexOf('git ls-remote')).toBeLessThan(cmd.indexOf('bun remove -g gbrain'));
     expect(cmd.indexOf('bun remove -g gbrain')).toBeLessThan(cmd.indexOf('bun add -g'));
-    expect(bunReinstallCommand('')).toBe('bun remove -g gbrain && bun add -g github:jaypetez/gbrain-copilot');
+    expect(bunReinstallCommand('')).toBe('bun remove -g gbrain && bun add -g --backend=copyfile github:jaypetez/gbrain-copilot');
   });
 
   test('POSIX hint is the guarded one-liner plus a restore line; Windows prints one step per line', () => {
     expect(reinstallHintLines('0.60.213.0', '0.60.200.0', 'linux')).toEqual([
       bunReinstallCommand('#v0.60.213.0'),
-      'If the add fails, restore 0.60.200.0 with: bun add -g github:jaypetez/gbrain-copilot#v0.60.200.0',
+      'If the add fails, restore 0.60.200.0 with: bun add -g --backend=copyfile github:jaypetez/gbrain-copilot#v0.60.200.0',
     ]);
-    const win = reinstallHintLines('0.60.213.0', '0.60.200.0', 'win32');
+    const win = reinstallHintLines('0.60.213.0', '0.60.200.0', 'win32', 'C:\\Users\\a\\.bun\\bin');
     expect(win.some(l => l.includes('&&'))).toBe(false);
     expect(win.slice(1)).toEqual([
       'git ls-remote --exit-code --tags https://github.com/jaypetez/gbrain-copilot refs/tags/v0.60.213.0',
       'bun remove -g gbrain',
-      'bun add -g github:jaypetez/gbrain-copilot#v0.60.213.0',
-      'If the add fails, restore 0.60.200.0 with: bun add -g github:jaypetez/gbrain-copilot#v0.60.200.0',
+      "If C:\\Users\\a\\.bun\\bin\\gbrain.exe is still there, move it aside: Move-Item -LiteralPath 'C:\\Users\\a\\.bun\\bin\\gbrain.exe' -Destination 'C:\\Users\\a\\.bun\\bin\\gbrain.exe.stale' -Force",
+      'bun add -g --backend=copyfile github:jaypetez/gbrain-copilot#v0.60.213.0',
+      'If the add fails, move C:\\Users\\a\\.bun\\bin\\gbrain.exe aside the same way again, then restore 0.60.200.0 with: bun add -g --backend=copyfile github:jaypetez/gbrain-copilot#v0.60.200.0',
     ]);
   });
 
@@ -83,8 +84,8 @@ async function runPinnedUpgrade(gitShim: string, targetVersion: string): Promise
   const globalRoot = join(home, '.bun', 'install', 'global');
   const pkgDir = join(globalRoot, 'node_modules', 'gbrain');
   mkdirSync(pkgDir, { recursive: true });
-  writeFileSync(join(globalRoot, 'package.json'), JSON.stringify({ dependencies: { gbrain: `github:garrytan/gbrain#v${VERSION}` } }));
-  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: 'gbrain', repository: 'github:garrytan/gbrain' }));
+  writeFileSync(join(globalRoot, 'package.json'), JSON.stringify({ dependencies: { gbrain: `github:jaypetez/gbrain-copilot#v${VERSION}` } }));
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: 'gbrain', repository: 'github:jaypetez/gbrain-copilot' }));
   const driver = join(pkgDir, 'driver.ts');
   writeFileSync(driver, `import { runUpgrade } from '${REPO}/src/commands/upgrade.ts';\nawait runUpgrade(['--swap-only', '--no-bun-floor-check'], { targetVersion: '${targetVersion}' });\n`);
   // The alpha channel: a stable install resolves its target from the evidence record (test/upgrade-stable-channel.test.ts).
@@ -118,7 +119,7 @@ describe('#6662 upgrade on a pinned install whose target tag is missing', () => 
       expect(r.stderr).toContain(`v${target} is not published yet`);
       expect(r.stderr).toContain(`The newest published release is 98.0.0.0.`);
       expect(r.stderr).toContain(bunReinstallCommand('#v98.0.0.0'));
-      expect(r.stderr).toContain(`restore ${VERSION} with: bun add -g github:jaypetez/gbrain-copilot#v${VERSION}`);
+      expect(r.stderr).toContain(`restore ${VERSION} with: bun add -g --backend=copyfile github:jaypetez/gbrain-copilot#v${VERSION}`);
       expect(r.stderr).not.toContain(`gbrain#v${target}`);
     } finally {
       rmSync(r.home, { recursive: true, force: true });

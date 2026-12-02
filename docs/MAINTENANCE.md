@@ -13,7 +13,7 @@ fork owns an identity layer that must survive every merge.
 ## Prerequisites
 
 - **Bun** — the whole toolchain runs on Bun (`package.json` floor is
-  `>=1.4.0`; CI pins `1.4.3` in `.github/workflows/*`). Keep local Bun at or
+  `>=1.4.4`; CI pins `1.4.4` in `.github/workflows/*`). Keep local Bun at or
   above the CI pin so "green locally" means "green in CI" (`bun upgrade`).
   Install from <https://bun.sh>.
 - **git**, **gh** (GitHub CLI), and **Node** (used by a few scripts).
@@ -164,8 +164,10 @@ bash scripts/check-fork-hygiene.sh             # catches leaked garrytan/gbrain 
 > **CI on the PR:** `test.yml` runs only a cheap tier on pull requests. Add the
 > `full-ci` label or `gh workflow run test.yml --ref <branch>` for the full suite.
 
-Then run the 3-line version-consistency audit from `CLAUDE.md` and ship via
-`/ship`.
+Check that the fork's version stamps agree, then open a sync PR. Merge with
+a merge commit, not a squash or rebase, to keep upstream commits in `main`'s
+history for the next sync. A source sync does not publish a release; use
+`/ship` for a separate release.
 
 > **Large or risky upstream diff?** Cherry-pick instead of a full merge:
 > `git cherry-pick <sha>` for the specific fixes you want, skipping churn.

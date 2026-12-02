@@ -296,6 +296,58 @@ import { v292 } from './v292-refresh-write-barrier.ts';
 import { v293 } from './v293-qm-attest-sources.ts';
 import { v294 } from './v294-refresh-barrier-import-deferral.ts';
 import { v295 } from './v295-refresh-retry-hint-history-index.ts';
+import { v296 } from './v296-ingest-applied-captures.ts';
+import { v297 } from './v297-chronicle-judge-window.ts';
+import { v298 } from './v298-attest-read.ts';
+import { v299 } from './v299-access-member-sources.ts';
+import { v300 } from './v300-memory-proposals.ts';
+import { v301 } from './v301-member-email.ts';
+import { v302 } from './v302-link-transitions-source.ts';
+import { v303 } from './v303-access-page-rules.ts';
+import { v304 } from './v304-access-owner-origin.ts';
+import { v305 } from './v305-access-lineage-designs.ts';
+import { v306 } from './v306-member-page-withdrawal-scope.ts';
+import { v307 } from './v307-page-label-guards.ts';
+import { v308 } from './v308-access-labelled-only.ts';
+import { v309 } from './v309-requester-scope.ts';
+import { v310 } from './v310-mcp-request-log-rollup.ts';
+import { v311 } from './v311-concept-inputs-private.ts';
+import { v312 } from './v312-guest-notes.ts';
+import { v313 } from './v313-wake-events.ts';
+import { v314 } from './v314-guest-notes-fail-closed.ts';
+import { v315 } from './v315-facts-context-head-index.ts';
+import { v316 } from './v316-pages-source-type-index.ts';
+import { v317 } from './v317-pages-projection-waiting-index.ts';
+import { v318 } from './v318-guard-ledgers-fail-closed.ts';
+import { v319 } from './v319-principal-private-facts.ts';
+import { v320 } from './v320-owner-only-lineage.ts';
+import { v321 } from './v321-unbacked-entity-keys-guards.ts';
+import { v322 } from './v322-owner-only-marks.ts';
+import { v323 } from './v323-token-read-shared.ts';
+import { v324 } from './v324-secret-store.ts';
+import { v325 } from './v325-entity-identity-reviews.ts';
+import { v326 } from './v326-pages-title-lower-hash-index.ts';
+import { v327 } from './v327-access-handovers.ts';
+import { v328 } from './v328-owner-only-reads-complete.ts';
+import { v329 } from './v329-serves-since-subsecond.ts';
+import { v330 } from './v330-entity-identity-reviews-evidence.ts';
+import { v331 } from './v331-access-read-log.ts';
+import { v332 } from './v332-engine-writer-observations.ts';
+import { v333 } from './v333-hold-page-id.ts';
+import { v334 } from './v334-learning-items.ts';
+import { v335 } from './v335-pages-spelling-key-index.ts';
+import { v336 } from './v336-files-follow-page-slug.ts';
+import { v337 } from './v337-write-gate-hold-rechecks.ts';
+import { v338 } from './v338-oauth-refresh-rotations.ts';
+import { v339 } from './v339-facts-valid-from-nullable.ts';
+import { v340 } from './v340-engine-writer-observations-write-protocol.ts';
+import { v341 } from './v341-atom-scan-input-digest.ts';
+import { v342 } from './v342-content-author-attribution.ts';
+import { v343 } from './v343-content-author-backfill.ts';
+import { v344 } from './v344-persistence-request-window-indexes.ts';
+import { v345 } from './v345-managed-read-indexes.ts';
+import { v346 } from './v346-model-batches.ts';
+import { v347 } from './v347-people-candidates.ts';
 
 // Array order is historical (see HISTORICAL_ARRAY_ORDER in the generator); the
 // runner sorts by version before applying.
@@ -590,4 +642,56 @@ export const MIGRATIONS: Migration[] = [
   v293,
   v294,
   v295,
+  v296,
+  v297,
+  v298,
+  v299,
+  v300,
+  v301,
+  v302,
+  v303,
+  v304,
+  v305,
+  v306,
+  v307,
+  v308,
+  v309,
+  v310,
+  v311,
+  v312,
+  v313,
+  v314,
+  v315,
+  v316,
+  v317,
+  v318,
+  v319,
+  v320,
+  v321,
+  v322,
+  v323,
+  v324,
+  v325,
+  v326,
+  v327,
+  v328,
+  v329,
+  v330,
+  v331,
+  v332,
+  v333,
+  v334,
+  v335,
+  v336,
+  v337,
+  v338,
+  v339,
+  v340,
+  v341,
+  v342,
+  v343,
+  v344,
+  v345,
+  v346,
+  v347,
 ];

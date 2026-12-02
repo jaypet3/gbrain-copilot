@@ -97,7 +97,7 @@ branded types for capability-scoped handles are **[Layer 1]** TypeScript practic
 
 No new artifact is published. Compiled binary must keep bundling: 170 migration modules (static imports only), engine-sql modules
 (static), command modules (lazy but with string-literal specifiers, AR8). Existing gates: `check-compile-autoload.sh`,
-`check-pglite-embedded.sh`, `check-cli-executable.sh`. The dominant install path `bun install -g github:garrytan/gbrain` runs
+`check-pglite-embedded.sh`, `check-cli-executable.sh`. The dominant install path `bun install -g github:jaypetez/gbrain-copilot` runs
 source, so module count does affect engine-connect cold start (PF3).
 
 ### C. Scope Challenge findings

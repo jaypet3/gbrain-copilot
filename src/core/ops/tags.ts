@@ -5,6 +5,7 @@
  * ../operations.ts. Never import from '../operations.ts' here (cycle).
  */
 
+import { normalizeSlug } from '../utils.ts';
 import type { Operation, OperationContext } from './contract.ts';
 import { fenceTranscriptText, quotesStored, unquoteTranscriptText } from '../search/transcript-quote.ts';
 import { enforceClientSlugFence, readPolicyOpts } from './context.ts';
@@ -15,7 +16,7 @@ import { MERGE_PRECONDITION_PARAMS, WRITE_REQUEST_PARAM } from '../persistence/p
 
 /** #8384: a remote caller's tag copied out of a quoted read (get_tags, get_page, fetch) names the tag, not its fence. */
 function unquotedTag(ctx: OperationContext, p: Record<string, unknown>): Record<string, unknown> {
-  return ctx.remote === false || typeof p.tag !== 'string' || typeof p.slug !== 'string' ? p : { ...p, tag: unquoteTranscriptText(p.tag, p.slug.toLowerCase()) };
+  return ctx.remote === false || typeof p.tag !== 'string' || typeof p.slug !== 'string' ? p : { ...p, tag: unquoteTranscriptText(p.tag, normalizeSlug(p.slug)) };
 }
 
 const add_tag: Operation = {
@@ -75,14 +76,15 @@ const get_tags: Operation = {
     // (ctx.auth.allowedSources) reaches the engine, not just scalar ctx.sourceId.
     // Was `ctx.sourceId ? {sourceId} : {}` — a federated client got '{}' →
     // engine fell back to 'default' (functionality gap + cross-source leak).
-    // Untrusted callers never learn a private or soft-deleted page's tags
-    // (readPolicyOpts resolves the operator's private-pages posture).
+    // Untrusted callers never learn a private page's tags (readPolicyOpts
+    // resolves the operator's private-pages posture), and no caller reads a
+    // soft-deleted page's tags: they come back with restore_page.
     const policy = await readPolicyOpts(ctx);
     const tags = await ctx.engine.getTags(p.slug as string, {
       sourceId: policy.sourceId,
       sourceIds: policy.sourceIds,
       excludePrivate: policy.excludePrivate,
-      liveOnly: ctx.remote !== false,
+      liveOnly: true,
     });
     if (ctx.remote === false || tags.length === 0) return tags;
     // #8384: a remote reader gets a quoted page's tags quoted, as get_page and fetch return them.

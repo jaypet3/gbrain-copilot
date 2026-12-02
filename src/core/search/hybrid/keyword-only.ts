@@ -6,7 +6,7 @@
 import { type HybridRequest, applyIdentityBoosts, emitHybridMeta } from './request.ts';
 import type { LexicalArms } from './arms.ts';
 import { applyFeedbackStage } from '../feedback-boost.ts';
-import { type PostFusionOpts, RRF_K, rrfFusionWeighted, runPostFusionStages, stampContentFlags, stampUnverifiedExtractions } from '../hybrid.ts';
+import { type PostFusionOpts, PRE_FUSION_POOL_FLOOR, RRF_K, rrfFusionWeighted, runPostFusionStages, stampContentFlags, stampUnverifiedExtractions } from '../hybrid.ts';
 import { type RelationalEvidenceSlotDecision, ensureRelationalEvidenceSlot } from '../relational-recall.ts';
 import type { SearchResult } from '../../types.ts';
 import type { FusionListEntry } from '../fusion-lists.ts';
@@ -14,22 +14,62 @@ import { applyAliasHop } from '../alias-hop.ts';
 import { applyExactLookupTier } from '../exact-lookup.ts';
 import { dedupResults, segmentRegions } from '../dedup.ts';
 import { enforceTokenBudget } from '../token-budget.ts';
-import { pushDegraded, stampBudgetStage } from './degraded.ts';
-import { stampEvidence } from '../evidence.ts';
-import { applyEvidenceGate } from '../decide-stage.ts';
+import { isTimeoutError, pushDegraded, stampBudgetStage } from './degraded.ts';
+import { markKeywordHits, stampEvidence } from '../evidence.ts';
+import { applyEvidenceGate, gateFillRows } from '../decide-stage.ts';
+import { isKeywordSkippedAfterTimeout } from '../../postgres-engine/keyword-timeout-cache.ts';
 import { collapsePool, prioritize } from './rank.ts';
 import { readGeneratedPages } from '../provenance-demotion.ts';
 import { warnOncePerProcess } from '../../utils.ts';
+import { hasCJK } from '../../cjk.ts';
+import { keywordTier, MATCHED_TERM_WEIGHT } from '../cjk-keyword-sql.ts';
+import { clampSearchLimit } from '../../engine.ts';
+import { searchLimitCap } from '../eval-pool-depth.ts';
 
-/** No embedding provider (and no multimodal route): keyword + title + relational only. */
-export async function searchWithoutEmbeddings(
+const pagesOf = (r: SearchResult) => [r.slug, ...(r.collapsed ?? []).map(c => c.slug), ...(r.redirect_to ? [r.redirect_to] : [])].map(slug => `${r.source_id ?? 'default'}:${slug}`);
+
+/**
+ * GST-4141: the CJK keyword arm's tiered rows score `MATCHED_TERM_WEIGHT * tier` plus a term-frequency part below one
+ * tier, so a full match outranks a partial one. The boost stages multiply the whole score, which let a recent partial
+ * match overtake an older full match, and as the pool grew with the offset a page moved across a page boundary and was
+ * returned twice. The stages now see only the part within the tier (each row's base_score keeps the arm's score); the
+ * tier is added back after them over that part squashed below one tier, so boosts reorder rows within a tier only.
+ * Null when the rows are not one tiered statement's own rows (a fused list carries rank scores and no tier).
+ */
+function separateKeywordTiers(rows: SearchResult[]): Map<SearchResult, number> | null {
+  const tiers = new Map<SearchResult, number>();
+  for (const r of rows) {
+    const tier = keywordTier(r);
+    if (tier === undefined) return null;
+    tiers.set(r, tier);
+  }
+  for (const r of rows) {
+    r.base_score ??= r.score;
+    r.score = Math.max(0, r.score - MATCHED_TERM_WEIGHT * tiers.get(r)!);
+  }
+  return tiers;
+}
+
+function rejoinKeywordTier(r: SearchResult, tier: number | undefined): number {
+  if (tier === undefined) return r.score;
+  const within = Math.max(0, r.score);
+  return MATCHED_TERM_WEIGHT * tier + (MATCHED_TERM_WEIGHT - 1) * within / (within + MATCHED_TERM_WEIGHT - 1);
+}
+
+/**
+ * The keyless path's row stages, from the arms' rows to the pool the evidence
+ * gate reads. `held` is empty for the request's own rows. The any-word fill
+ * (GST-2762) calls it again with the page so far as `held`, so its rows pass
+ * the same stages and never repeat a held page.
+ */
+async function keylessRowStages(
   req: HybridRequest,
-  { earlyModality, keywordResults, titleResults, exactLookupOpts }: LexicalArms,
+  { keywordResults, titleResults, exactLookupOpts }: LexicalArms,
   relationalList: SearchResult[],
   postFusionOpts: PostFusionOpts,
-  providerProbe: string | undefined,
+  held: SearchResult[],
 ): Promise<SearchResult[]> {
-  const { engine, query, opts, resolvedMode, resolvedCol, limit, offset, suggestions, detailResolved, ctBoost, aliasHopOpts, degraded } = req;
+  const { engine, query, opts, resolvedMode, ctBoost, aliasHopOpts } = req;
   // v0.43 — fuse the relational arm with keyword so typed-edge answers
   // survive on the no-embedding-provider path (the relational win is most
   // valuable exactly when vector is unavailable). The title arm fuses here
@@ -39,7 +79,7 @@ export async function searchWithoutEmbeddings(
   // boost skips them (flag survives fusion's result spread).
   await stampUnverifiedExtractions(engine, [...keywordResults, ...titleResults, ...relationalList], opts);
   let noEmbedResults = keywordResults;
-  const trace = opts?.explainTarget;
+  const trace = held.length ? undefined : opts?.explainTarget;
   if (trace) {
     trace.observe('arm:keyword', keywordResults);
     trace.observe('arm:title', titleResults);
@@ -52,22 +92,126 @@ export async function searchWithoutEmbeddings(
     if (relationalList.length > 0) noEmbedLists.push({ list: relationalList, k: fk, arm: 'relational' });
     noEmbedResults = rrfFusionWeighted(noEmbedLists, ctBoost, opts?.explain === true || trace !== undefined);
   }
+  let pageBlock: Map<string, number> | undefined;
   if (noEmbedResults.length > 0) {
     const generatedRead = readGeneratedPages(engine, noEmbedResults);
-    await runPostFusionStages(engine, noEmbedResults, postFusionOpts);
+    const tiers = separateKeywordTiers(noEmbedResults);
+    // GST-4141: tiered rows are re-sorted one block of the arm's order (perArmPoolLimit's floor) at a time, so a deeper
+    // page, whose pool holds more blocks, ranks the earlier blocks exactly as a shallower page did: no page repeats.
+    const blockRows = Math.max(PRE_FUSION_POOL_FLOOR, resolvedMode.diverse_pool_depth);
+    const block = new Map(tiers ? noEmbedResults.map((r, i) => [r, Math.floor(i / blockRows)]) : []);
+    const blockOf = (r: SearchResult) => block.get(r) ?? 0;
+    if (tiers) {
+      pageBlock = new Map();
+      for (const [r, b] of block) if (!pageBlock.has(pagesOf(r)[0]!)) pageBlock.set(pagesOf(r)[0]!, b);
+    }
+    await runPostFusionStages(engine, noEmbedResults, postFusionOpts, req.degraded);
     await applyIdentityBoosts(req, noEmbedResults, generatedRead);
-    noEmbedResults.sort((a, b) => b.score - a.score);
+    noEmbedResults.sort((a, b) => blockOf(a) - blockOf(b) || b.score - a.score);
     noEmbedResults = await applyFeedbackStage(engine, noEmbedResults, { reranked: false });
+    if (tiers) {
+      for (const r of noEmbedResults) r.score = rejoinKeywordTier(r, tiers.get(r));
+      // Stable: the feedback order holds within each tier of each block.
+      noEmbedResults.sort((a, b) => blockOf(a) - blockOf(b) || tiers.get(b)! - tiers.get(a)!);
+    }
   }
   // T3/T4 — alias hop + evidence stamp even without an embedding provider
   // (the named-thing fix is most valuable exactly when vector is unavailable).
   trace?.observe('fused', noEmbedResults);
-  const noEmbedDeduped = prioritize(req, await collapsePool(req, dedupResults(noEmbedResults, { regions: await segmentRegions(engine, noEmbedResults) })));
+  // Dedup and collapse see the held rows, so a fill row that repeats, redirects to or copies a held page folds away; only rows that touch no held page go on.
+  const heldPages = new Set(held.flatMap(pagesOf));
+  const own = (rows: SearchResult[]) => held.length ? rows.filter(r => !pagesOf(r).some(k => heldPages.has(k))) : rows;
+  const pooled = held.length ? [...held, ...noEmbedResults] : noEmbedResults;
+  // Dedup, collapse and the priors re-sort by score; a stable sort puts each row back in its block. An identity row (the
+  // exact-lookup tier or the alias hop, which find it at any depth) stays ahead of every block.
+  const blockAt = (r: SearchResult) => r.exact_lookup || r.alias_hit || r.qualified_alias_hit ? -1 : pageBlock!.get(pagesOf(r)[0]!) ?? 0;
+  const inBlocks = (rows: SearchResult[]) => pageBlock ? rows.sort((a, b) => blockAt(a) - blockAt(b)) : rows;
+  const noEmbedDeduped = inBlocks(prioritize(req, own(await collapsePool(req, dedupResults(pooled, { regions: await segmentRegions(engine, pooled) })))));
   trace?.observe('deduped', noEmbedDeduped);
   const noEmbedPreExact = await applyAliasHop(engine, noEmbedDeduped, query, aliasHopOpts);
   // #1663 — structural exact-lookup tier (slug / exact-title identity).
-  const noEmbedHopped = await collapsePool(req, await applyExactLookupTier(engine, noEmbedPreExact, query, exactLookupOpts));
+  const noEmbedExact = own(await applyExactLookupTier(engine, noEmbedPreExact, query, exactLookupOpts));
+  const noEmbedHopped = inBlocks(own(await collapsePool(req, held.length ? [...held, ...noEmbedExact] : noEmbedExact)));
   stampEvidence(noEmbedHopped, { cosineFloor: resolvedMode.evidence_cosine_floor });
+  return noEmbedHopped;
+}
+
+/**
+ * GST-2762: on a brain with no embedding provider, a first page the all-words
+ * rows leave short is filled with pages that hold only some of the words. The
+ * fill rows come from the keyword arm's own statement (SearchOpts.orFill), go
+ * through keylessRowStages behind the page so far and through the evidence
+ * gate's request (gateFillRows), and are returned to be appended: scored at or
+ * below the page's lowest row, marked keyword_fill, never more than the empty
+ * slots. A failed fetch or a check that did not judge them adds nothing and
+ * reports keyword_candidates_incomplete. Only callers that pass
+ * HybridSearchOpts.anyWordFill (the search and query operations) get it.
+ *
+ * Invariant (pinned by the property tests in test/search/keyless-any-word-fill.test.ts):
+ * with the fill on, the response begins with exactly the rows the fill-off
+ * response returns, here and at the search and query operations (chooseFill in
+ * ops/search.ts), and a fill row passes every stage a normal row passes,
+ * visibility and source scope included.
+ */
+async function anyWordFill(req: HybridRequest, lexical: LexicalArms, postFusionOpts: PostFusionOpts, pool: SearchResult[]): Promise<SearchResult[]> {
+  const { engine, query, opts, limit, offset, degraded, searchOpts } = req;
+  const { earlyModality, keywordResults } = lexical;
+  const room = limit - pool.length;
+  // Only a caller that asked gets the fill, and a Chinese, Japanese or Korean question has no any-word form: its keyword arm already matches term by term.
+  if (opts?.anyWordFill !== true || hasCJK(query)) return [];
+  if (opts?.decide?.keywordOnly || offset > 0 || room <= 0 || earlyModality === 'image') return [];
+  if (keywordResults.length === 0 || keywordResults.some(r => r.keyword_relaxed) || keywordResults.length >= (searchOpts.limit ?? Infinity)) return [];
+  const heldPages = new Set(pool.flatMap(pagesOf));
+  let candidates: SearchResult[];
+  try {
+    const anyWord = await engine.searchKeyword(query, { ...searchOpts, ...(opts?.useCache === false ? {} : { keywordTimeoutCache: true }), orFill: true });
+    // Pages the keyword arm returned are left out, the rest fit the arm's limit, each scored below the arm's lowest row.
+    const armPages = new Set(keywordResults.map(r => r.page_id));
+    const floor = Math.min(...keywordResults.map(r => r.score));
+    const top = Math.max(...anyWord.map(r => r.score));
+    candidates = anyWord.filter(r => r.keyword_fill === true && !armPages.has(r.page_id)).slice(0, clampSearchLimit(searchOpts.limit, 20, searchLimitCap()) - keywordResults.length)
+      .map(r => ({ ...r, score: floor * 0.5 * (top > 0 ? r.score / top : 1) })).filter(r => !heldPages.has(pagesOf(r)[0]!));
+  } catch (err) {
+    pushDegraded(degraded, 'keyword_candidates_incomplete', isTimeoutError(err) || isKeywordSkippedAfterTimeout(err) ? 'timeout' : 'provider_error');
+    return [];
+  }
+  if (candidates.length === 0) return [];
+  // GST-2786: a fault in the fill's own stages or checks withholds the fill; the page keeps the rows it had without it.
+  let judged: SearchResult[] | null;
+  try {
+    markKeywordHits(candidates);
+    const staged = await keylessRowStages(req, { ...lexical, keywordResults: candidates, titleResults: [] }, [], postFusionOpts, pool);
+    let ceiling = Math.min(Infinity, ...pool.map(r => r.score).filter(Number.isFinite));
+    const marked = staged.map(r => {
+      const cap = ceiling > 0 ? ceiling * 0.99 : ceiling;
+      ceiling = Number.isFinite(r.score) ? Math.min(r.score, cap) : Number.isFinite(cap) ? cap : 0;
+      return { ...r, keyword_fill: true as const, score: ceiling };
+    });
+    judged = await gateFillRows(req.decide, query, marked, pool.length);
+  } catch {
+    judged = null;
+  }
+  if (judged === null) {
+    pushDegraded(degraded, 'keyword_candidates_incomplete', 'provider_error');
+    return [];
+  }
+  const fill = judged.slice(0, room);
+  opts?.explainTarget?.observe('arm:keyword_fill', fill);
+  return fill;
+}
+
+/** No embedding provider (and no multimodal route): keyword + title + relational only. */
+export async function searchWithoutEmbeddings(
+  req: HybridRequest,
+  lexical: LexicalArms,
+  relationalList: SearchResult[],
+  postFusionOpts: PostFusionOpts,
+  providerProbe: string | undefined,
+): Promise<SearchResult[]> {
+  const { engine, query, opts, resolvedMode, resolvedCol, limit, offset, suggestions, detailResolved, degraded } = req;
+  const { earlyModality, keywordResults } = lexical;
+  const trace = opts?.explainTarget;
+  const noEmbedHopped = await keylessRowStages(req, lexical, relationalList, postFusionOpts, []);
   // System One S3 evidence gate (no-op when the slot is off), at the fused path's position.
   const noEmbedGated = await applyEvidenceGate(req.decide, query, noEmbedHopped);
   // #3995 — guaranteed page-1 relational evidence: a fired arm's answer is
@@ -83,6 +227,8 @@ export async function searchWithoutEmbeddings(
     noEmbedPool = r.pool;
     noEmbedRelSlot = r.decision;
   }
+  const noEmbedFill = await anyWordFill(req, lexical, postFusionOpts, noEmbedPool);
+  if (noEmbedFill.length > 0) noEmbedPool = [...noEmbedPool, ...noEmbedFill];
   trace?.observe('return_pool', noEmbedPool);
   const noEmbedSliced = noEmbedPool.slice(offset, offset + limit);
   trace?.observe('limit_slice', noEmbedSliced);
@@ -178,7 +324,7 @@ export async function searchVectorFallback(
   }
   if (fallbackResults.length > 0) {
     const generatedRead = readGeneratedPages(engine, fallbackResults);
-    await runPostFusionStages(engine, fallbackResults, postFusionOpts);
+    await runPostFusionStages(engine, fallbackResults, postFusionOpts, req.degraded);
     await applyIdentityBoosts(req, fallbackResults, generatedRead);
     fallbackResults.sort((a, b) => b.score - a.score);
     fallbackResults = await applyFeedbackStage(engine, fallbackResults, { reranked: false });

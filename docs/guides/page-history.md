@@ -114,7 +114,7 @@ A trusted local caller sees every stored reason. A remote caller (an MCP client)
 sees a version's reason only when both that version and the version that
 replaced it are world-visible. The reason for turning a page private, or for
 any change made while it was private, is therefore never shown remotely. When
-the replacing version was later pruned (large pages keep a few versions), its
+the replacing version was later pruned (large pages and holding pages keep a few versions), its
 visibility can no longer be checked and the reason is withheld from remote
 callers. Remote reasons go through the same text sanitizer as version bodies.
 
@@ -169,7 +169,8 @@ git log --first-parent --format='%H %(trailers:key=gbrain-reason,valueonly)' <ra
 ```
 
 A commit and file that a purge has tombstoned (below) never gives a reason
-again, not even on a full re-import.
+again, not even on a full re-import, or a sync that read the trailer before
+the purge and saved the page after it.
 
 A source with no Git checkout (a repo-less brain, or a folder imported with
 `gbrain import`) reads no trailers, prints none of these notices and marks no
@@ -198,6 +199,11 @@ reaches every copy of a reason that quotes the claim:
   The receipt counts these in `removed.reason_purge_tombstones` and lists the
   commits under the `git_commit_messages` residual.
 
+Before #8635 was fixed, a sync that read a reason just before a purge could
+still save it afterwards. `gbrain repair purged-change-reasons` finds those
+versions and, after you agree, sets them to `[purged]`
+([purged change reasons](repair.md#purged-change-reasons)).
+
 Purge refuses before it changes anything when it cannot read that history:
 
 - `reason_purge_scan_failed`: reading the trailers failed: the source's folder
@@ -222,6 +228,35 @@ page, queued, failed or kept, with the same `purge_blocked_pending_recovery`
 refusal while one carrying a reason is being written. Its receipt checks both
 stores (`persistence_requests`, `persistence_effects`). Commits already in the
 repository keep their messages, as above.
+
+<a id="removing-saved-versions"></a>
+## Removing saved versions
+
+Every write saves the page's prior text as a version, so a page an agent
+rewrites often can keep thousands of copies of itself (#9737). The brain owner
+removes them with `gbrain pages prune-history` (local CLI only; a thin client
+is refused). Pick the pages: one slug, `--prefix <p>`, `--type <t>` or
+`--all`, with `--source <id>` to stay in one source. Pick what goes:
+`--keep N` keeps each page's newest N versions (segmented versions count toward
+N and are never removed), `--older-than 30d` only takes
+versions saved before then (the two combine), and `--version <id>` names exact
+versions of one slug. A slug that names a page in more than one source needs
+`--source`.
+
+1. Preview: `gbrain pages prune-history --prefix notes/ --keep 20 --json`. It
+   lists the pages, how many versions each loses and keeps, their dates and a
+   `plan_hash`, and changes nothing.
+2. Apply that exact plan by adding `--yes --expect <plan_hash>`. If anything
+   changed since the preview it refuses with `preview_changed`; preview again.
+3. Verify with the same preview command: nothing is left to remove.
+
+The live page never changes. `agent_policy` pages, deleted pages and segmented
+versions keep their history, and later answers about dates inside a removed
+span say `history_pruned` (see [When history is incomplete](#when-history-is-incomplete)).
+A removed version can't be restored from gbrain; on a brain with a Git
+repository the file's commits are untouched.
+
+**Say to your agent:** *"My notes pages have years of versions. Show me what keeping the newest 20 would remove, then do it."*
 
 ## Choosing how to record a change
 

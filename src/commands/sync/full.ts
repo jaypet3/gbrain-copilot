@@ -13,12 +13,15 @@ import {
   unsyncableReason,
   matchesAnyGlob,
   loadSyncFailures,
+  clearFailures,
   formatCodeBreakdown,
   formatFailedFileList,
   applySyncFailureGate,
   isSkippablePath,
   resolveAutoSkipThreshold,
   summarizeFailuresByCode,
+  STRICT_REQUIRES_MANAGED,
+  strictRequiresManagedAdvice,
   isEmbeddingInfraCode,
   DEFAULT_SOURCE_ID,
   RENAME_SENTINEL_PREFIX,
@@ -137,6 +140,7 @@ export async function performFullSync(
       // issue #1939: performFullSync owns the failure ledger + bookmark via the
       // shared gate below; don't let runImport double-record or write its own.
       managedBookmark: true,
+      noticeRun: 'sync',
       // #5988: a held rename destination whose old page changed is held, never imported as a new page.
       heldPaths: new Set(holds?.heldPaths),
       // #5988: content refusals are held, not failed (never gating the bookmark).
@@ -206,6 +210,9 @@ export async function performFullSync(
   // clear-then-verify-restore semantics.
   await sweepOrphanedRenameSentinels(engine, fullSourceId, fullFailureSet);
   if (!fullGate.advanced) return withReasonNotices(await reportBlockedFullSync(engine, opts, anchorPath, headCommit, result, fullGate), reasons, opts.sourceId);
+  // #10454: the source is now re-anchored at headCommit, so an open `<head>` (history rewrite) sentinel is resolved, as
+  // the incremental path resolves it once pin ancestry verifies (#2734). Only after the advance: a blocked run keeps it.
+  if (loadSyncFailures().some(e => e.source_id === fullSourceId && e.path === '<head>')) clearFailures(fullSourceId, ['<head>']);
   if (fullGate.acknowledged > 0) {
     serr(`  Acknowledged ${fullGate.acknowledged} failure(s) and advanced past them.`);
   }
@@ -268,6 +275,7 @@ export async function performFullSync(
     ...(result.malformedSkipped ? { malformedSkipped: result.malformedSkipped } : {}),
     ...(result.type_warnings ? { type_warnings: result.type_warnings } : {}),
     ...(result.resealed ? { resealed: result.resealed } : {}),
+    ...(result.privacy_label_notice ? { privacy_label_notice: result.privacy_label_notice } : {}),
     ...(reexportFailures.length ? { reexport_failures: reexportFailures } : {}),
   }, reasons, opts.sourceId);
 }
@@ -322,6 +330,7 @@ async function reportBlockedFullSync(
   fullGate: Awaited<ReturnType<typeof applySyncFailureGate>>,
 ): Promise<SyncResult> {
   const codeBreakdown = formatCodeBreakdown(result.failures);
+  const strictRefused = summarizeFailuresByCode(result.failures).some(c => c.code === STRICT_REQUIRES_MANAGED);
   if (fullGate.sentinelBlocked) {
     // #3479 review — say WHICH sentinel fired: a `<rename:…>` block here
     // used to print the history-changed message, pointing the operator at
@@ -346,7 +355,9 @@ async function reportBlockedFullSync(
     // #3875: code-aware copy — provider-infra failures must not be routed
     // to --skip-failed (same rationale as the incremental gate above).
     const infraCodes = summarizeFailuresByCode(result.failures).filter(c => isEmbeddingInfraCode(c.code));
-    if (infraCodes.length > 0) {
+    if (strictRefused) {
+      serr(`\nFull sync blocked: ${fileFailCount} file(s) failed (${STRICT_REQUIRES_MANAGED}):\n${codeBreakdown}\n${formatFailedFileList(result.failures)}\n\n${strictRequiresManagedAdvice(opts.sourceId)}`);
+    } else if (infraCodes.length > 0) {
       serr(
         `\nFull sync blocked: ${fileFailCount} file(s) failed — embedding provider errors:\n` +
         `${codeBreakdown}\n\n` +
@@ -376,6 +387,7 @@ async function reportBlockedFullSync(
     pagesAffected: [],
     failedFiles: result.failures.length,
     failureCodes: summarizeFailuresByCode(result.failures),
+    ...(strictRefused ? { failureAdvice: strictRequiresManagedAdvice(opts.sourceId) } : {}),
   };
 }
 
@@ -418,10 +430,11 @@ async function reconcileFullSyncDeletes(
     const scopeGitPath = gitRelativePath(gitContextRoot, syncScopeRoot);
     const rowRoot = slugRoot ?? syncScopeRoot;
     const lastSynced = gitMetafileHeads(gitContextRoot, [previousCommit]);
+    const scopeRel = (path: string) => slugRoot && scopeGitPath && path.startsWith(`${scopeGitPath}/`) ? path.slice(scopeGitPath.length + 1) : path;
     const metafilePage = metafilePagePredicate(metafilePages,
       firstMetafileHead(diskMetafileHeads(rowRoot), path => lastSynced.read(slugRoot || !scopeGitPath ? path : `${scopeGitPath}/${path}`)),
-      path => slugRoot && scopeGitPath && path.startsWith(`${scopeGitPath}/`) ? path.slice(scopeGitPath.length + 1) : path);
-    const reconcileSyncOpts = { ...(opts.strategy ? { strategy: opts.strategy } : {}), metafilePage };
+      scopeRel);
+    const reconcileSyncOpts = { ...(opts.strategy ? { strategy: opts.strategy } : {}), ...(opts.includeHidden ? { includeHidden: opts.includeHidden } : {}), ...(slugRoot && scopeGitPath ? { scopeRel } : {}), metafilePage };
     // collectSyncableFiles returns ABSOLUTE paths; source_path is stored
     // repo-relative (importFile uses `relative(dir, filePath)`), so relativize
     // to the same form before membership-testing — otherwise every page looks
@@ -534,7 +547,7 @@ async function reconcileFullSyncDeletes(
           try {
             const r = await writePageThrough(engine, slug, { sourceId: sid, expectedFileBytes: null });
             if (r.written) { reExported++; continue; }
-            if (r.skipped === 'disabled_by_config' || r.skipped === 'url_clone') continue;
+            if (r.skipped === 'disabled_by_config' || r.skipped === 'mirror_read_only' || r.skipped === 'url_clone') continue;
             if (r.skipped === 'file_changed') throw new OperationError('file_database_drift', 'The checkout file exists; re-export only restores absent files.', `If the file holds the newer edit, run gbrain sync --source ${sid} to import it; otherwise ask the user which version to keep.`);
             if (r.error) throw new Error(r.error);
             if (r.skipped === 'over_push_scan_cap') {

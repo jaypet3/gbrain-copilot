@@ -43,7 +43,9 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   rescore_skipped: { why: 'the rescoring pass was skipped', fix: 'doctor' },
   vector_arm_failed: { why: 'the vector retrieval arm failed', fix: 'doctor' },
   keyword_arm_failed: { why: 'the keyword retrieval arm failed', fix: 'doctor' },
+  supersede_check_failed: { why: 'the check for pages a newer page replaced failed, so results may include outdated pages that are neither flagged superseded nor ranked below their replacement; if currency matters, repeat the call', fix: 'doctor' },
   title_arm_failed: { why: 'the title retrieval arm failed', fix: 'doctor' },
+  entity_lookup_failed: { why: 'the page lookup for this name failed, so "not found" cannot be told from a lookup that did not run; that is not evidence the entity is absent', fix: 'doctor' },
   budget_dropped_all: { why: 'the token budget dropped every result; raise the budget parameter to see them', fix: null },
   budget_truncated: { why: 'the token budget cut some results; raise the budget parameter to see more', fix: null },
   keyword_zero: { why: 'keyword matching found nothing for these terms', fix: null },
@@ -59,6 +61,9 @@ export const DEGRADED_STAGE_GUIDANCE: Readonly<Record<RecallStage, StageGuidance
   projection_status_unknown: { why: 'whether recent writes are in the search index could not be checked', fix: 'doctor' },
   keyword_count_unavailable: { why: 'the keyword match count did not finish, so how many pages match the query is unknown', fix: null },
   saved_facts_withheld: { why: 'saved facts could not be checked for third-party text to quote, so they were withheld; the page results are complete', fix: 'doctor' },
+  fact_observed_date_unavailable: { why: 'when saved facts were said could not be read, so their date headers show observed unknown; that is not evidence the date is unknown', fix: 'doctor' },
+  contested_unavailable: { why: 'whether saved facts are disputed by another saved fact could not be checked, so no fact row carries a contested label; that is not evidence none is disputed', fix: 'doctor' },
+  facts_history_unavailable: { why: 'the saved values or dated facts a history question asks about for the named entity could not be read, so the facts block may be missing some; that is not evidence the brain has none', fix: 'doctor' },
   deadline: { why: 'the pack hit its time limit and is partial', fix: null },
   server_budget: { why: 'the server ran out of time budget for this pack', fix: null },
   no_query_terms: { why: 'the question has no searchable words and semantic search did not run, so no saved fact could be ranked against it', fix: 'embeddings' },
@@ -124,7 +129,7 @@ function rerankFix(reason: RerankFailedReason, retry?: { op: string; args: Recor
 }
 
 /** #6495: `keyword_arm_failed` with reason `skipped_after_timeout` (postgres-engine/keyword-timeout-cache.ts). */
-const KEYWORD_SKIPPED_WHY = 'the keyword arm was skipped: this exact keyword search hit the keyword statement timeout (search.keyword_statement_timeout_ms) within the last search.keyword_timeout_negative_cache_seconds (default 600 seconds), so the brain did not wait for the timeout again; a narrower query (source_id, types, since or until) runs keyword search, and the skip ends by itself when the entry expires';
+const KEYWORD_SKIPPED_WHY = 'the keyword arm was skipped: this exact keyword search hit the keyword statement timeout (search.keyword_statement_timeout_ms) within the last search.keyword_timeout_negative_cache_seconds (default 600 seconds), so the brain did not wait for the timeout again; a narrower query (source_id, types, since or until) runs keyword search, and the skip ends by itself when a background re-run in the serve of the statement answers or the entry expires';
 const KEYWORD_PLAN_VERIFY = { argv: ['gbrain', 'doctor', '--only', 'keyword_plan', '--json'] };
 function keywordPlanFix(): Action {
   return {
@@ -149,9 +154,12 @@ function projectionReadinessFix(): Action {
 function projectionPendingWhy(coverage: RetrievalCoverage, could: number, total: number): string {
   const counted = `(${could} of ${total}${coverage.capped ? '+' : ''} pending page(s) could match this query)`;
   const images = coverage.could_affect.pending_images ?? 0;
-  if (images === 0) return `recently written pages are being indexed and are not in the search index yet ${counted}`;
+  const rebuild = coverage.rebuild;
+  const rate = rebuild?.pages_per_second ? `, at about ${rebuild.pages_per_second < 10 ? rebuild.pages_per_second.toFixed(1) : Math.round(rebuild.pages_per_second)} page(s) per second measured since it started` : '';
+  const progress = rebuild ? `; the search index rebuild an upgrade started is ${rebuild.done} of ${rebuild.total} page(s) done${rate}, and \`gbrain doctor --only text_projection_readiness\` shows its progress` : '';
+  if (images === 0) return `${rebuild ? 'pages wait for that rebuild' : 'recently written pages are being indexed'} and are not in the search index yet ${counted}${progress}`;
   const text = could - images;
-  return `${images} image page(s) that could match are not in the search index and will not be indexed on their own: sealable images wait for \`gbrain projections drain\` and the rest for a paid re-import (\`gbrain embed --stale --images\`), and doctor's text_projection_readiness check counts them by class${text > 0 ? `; ${text} recently written page(s) are being indexed` : ''} ${counted}`;
+  return `${images} image page(s) that could match are not in the search index and will not be indexed on their own: sealable images wait for \`gbrain projections drain\` and the rest for a paid re-import (\`gbrain embed --stale --images\`), and doctor's text_projection_readiness check counts them by class${text > 0 ? `; ${text} recently written page(s) are being indexed` : ''} ${counted}${progress}`;
 }
 
 /** Doctor on the brain host; `run_doctor` where callable (renderAction drops it otherwise). */
@@ -208,7 +216,7 @@ export function degradedRecallNotice(
   const byChoice = opts.optedOut || entries.some(s => s.reason === 'embedding_disabled');
   const emb = fixKind === 'embeddings' ? (byChoice ? { byChoice: true } as { fix?: Action; byChoice: boolean } : embeddingsFix(opts.config, opts.transport)) : undefined;
   const onlyKeywordNeedsDoctor = keywordSkipped && names.every(n => n === 'keyword_arm_failed' || DEGRADED_STAGE_GUIDANCE[n].fix !== 'doctor');
-  const onlyImagesNeedDoctor = (opts.coverage?.could_affect?.pending_images ?? 0) > 0 && names.every(n => n === 'projection_pending' || DEGRADED_STAGE_GUIDANCE[n].fix !== 'doctor');
+  const onlyImagesNeedDoctor = ((opts.coverage?.could_affect?.pending_images ?? 0) > 0 || opts.coverage?.rebuild !== undefined) && names.every(n => n === 'projection_pending' || DEGRADED_STAGE_GUIDANCE[n].fix !== 'doctor');
   const fix = emb ? emb.fix
     : fixKind === 'doctor' ? (onlyKeywordNeedsDoctor ? keywordPlanFix() : onlyImagesNeedDoctor ? projectionReadinessFix() : doctorFix('Doctor names the failing retrieval dependency and its fix.'))
     : rerank ? rerankFix(rerank, opts.retry) : undefined;
@@ -296,6 +304,30 @@ export function keylessThinkNotice(): Notice {
   };
 }
 
+/** GBRA-437: a remote think's `model` was not used; the host's think model answered instead. */
+export function modelOverrideIgnoredNotice(reason: 'not_allowed' | 'unusable'): Notice {
+  return {
+    code: 'model_override_ignored',
+    kind: 'info',
+    dedupe_key: reason,
+    why: reason === 'not_allowed'
+      ? 'This brain runs think on its own configured model for remote callers, so the requested model was not used; think ran on the host think model instead (modelUsed names it). Omit model, or ask the brain owner to allow it on the brain host.'
+      : 'The requested model is allowed for remote callers on this brain but cannot run there right now, so it was not used; think ran on the host think model instead (modelUsed names it).',
+    ...(reason === 'not_allowed' ? {
+      fix: {
+        argv: ['gbrain', 'config', 'set', 'think.remote_models', '<models>'],
+        consent: ['paid'],
+        actor: 'host_admin',
+        why: 'think.remote_models is a comma-separated list of models remote callers may pick for think; every think answer is a paid call on the host\'s key.',
+        user_message: 'This brain answers remote think calls with its own configured model. The owner can allow another model on the brain host with gbrain config set think.remote_models <models>.',
+        inputs: [{ name: 'models', how: 'The current think.remote_models value plus the requested model, comma-separated.' }],
+        verify: { argv: ['gbrain', 'config', 'get', 'think.remote_models'] },
+        requires_exclusive: false,
+      },
+    } : {}),
+  };
+}
+
 /** think with save/take over MCP: persistence is local-CLI only, so `saved_slug` is null. */
 export function thinkNotSavedNotice(): Notice {
   return {
@@ -326,6 +358,56 @@ export function privateFactNotice(factId?: string | number): Notice {
   };
 }
 
+/**
+ * Lane 3 P1: on a brain with no person members an unbound remote credential speaks for the owner, so its profile
+ * writes land on the owner's profile, but it reads world facts only. A private profile fact (allergies by default) is
+ * then saved and never read back: remember says so once per session (no count), and context_pack {profile: true}
+ * names how many of the owner's private profile rows it left out. Private facts stay private; the fix binds the
+ * credential to the owner.
+ */
+export function profilePrivateHiddenNotice(hidden?: number): Notice {
+  const what = hidden === undefined
+    ? 'This private profile fact is saved on the owner\'s profile, but this credential cannot read it back'
+    : `${hidden} private profile fact${hidden === 1 ? ' is' : 's are'} on the owner's profile and left out of this read`;
+  return {
+    code: 'profile_private_hidden',
+    kind: 'info',
+    ...(hidden === undefined ? { dedupe_key: 'remember' } : {}),
+    why: `${what}: the credential is not bound to the brain owner, so it reads world-visible facts only (allergy facts are private by default). A missing allergy or constraint in its profile does not mean there is none. Tell the user; the owner lets this credential read them by naming an owner member and binding the credential to it.`,
+    fix: {
+      argv: ['gbrain', 'access', 'owner', 'set', '<member>'],
+      inputs: [{ name: 'member', how: 'The brain owner\'s enabled member id; on a brain with no members, add one first with gbrain access member add <id>. Then bind this credential: gbrain auth rescope --token <name> --member <member>.' }],
+      consent: [], actor: 'host_admin', requires_exclusive: false, docs: 'docs/guides/profile.md#who-a-profile-belongs-to',
+      why: 'Names the brain owner; a credential bound to that member then reads the owner\'s private profile facts.',
+    },
+  };
+}
+
+/**
+ * GST-2446: remember saved a fact for an entity that has no page, on a source whose pages are in Git. Once per entity
+ * per session. GST-2492: a fact held in Git (on memory/unattributed) needs nothing, so the notice only says where it is
+ * and when it moves; a fact in the database alone needs the user's word, so the step asks before creating the page.
+ */
+export function entityPageMissingNotice(sourceId: string, entitySlug: string, held?: { slug: string; committed: boolean }): Notice {
+  const base = { code: 'entity_page_missing', kind: 'info' as const, dedupe_key: `${sourceId}\0${entitySlug}` };
+  if (held) return { ...base,
+    why: `${held.committed ? 'Saved and committed to Git' : 'Saved in the database only, as its folder keeps its pages out of Git'}; held on ${held.slug} until ${entitySlug} has a page. Say that when you report the save. Nothing needs to run: once the page exists, the next maintenance cycle (gbrain dream) moves the fact into the page's Facts table${held.committed ? ', in its file' : ''}.` };
+  const userMessage = `The fact is saved in the database only: ${entitySlug} has no page, so it is in no file in Git. Should I create a page for ${entitySlug}?`;
+  return { ...base,
+    why: `Entity ${entitySlug} has no page in source ${sourceId}, so a fact saved for it is stored in the database only: recall returns it, but it is on no page and in no file in Git. Say that when you report the save, and ask the user whether to create the page; once it exists, the next maintenance cycle (gbrain dream) can move the facts saved for ${entitySlug} into the page's Facts table, in its file.`,
+    user_message: userMessage,
+    fix: {
+      ask_user: true,
+      argv: ['gbrain', 'put', entitySlug],
+      mcp: { tool: 'put_page', arguments: { slug: entitySlug, content: '<content>' } },
+      inputs: [{ name: 'content', how: `The page as Markdown: frontmatter with type and title, then what is known about ${entitySlug}. On the CLI, pass it on stdin.` }],
+      consent: [], actor: 'agent', requires_exclusive: false,
+      why: `Creates the page ${entitySlug}, so its facts have a file. Run it only after the user agrees.`,
+      verify: { argv: ['gbrain', 'get', entitySlug], mcp: { tool: 'get_page', arguments: { slug: entitySlug } } },
+    },
+  };
+}
+
 // ── dispatch producer ──────────────────────────────────────────────────────
 
 /** think's warning when the brain opted out of embedding and the question was never embedded. */
@@ -343,7 +425,7 @@ function factsDegradedReason(r: Record<string, unknown>): string | undefined {
 /** Did this call run keyword-only because the brain opted out of embedding (not a missing or failing provider)? */
 export function embeddingOptedOutFor(op: string, result: unknown, meta: Record<string, unknown>): boolean {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  if (op === 'search' || op === 'query') {
+  if (op === 'search' || op === 'query' || op === 'find_experts') {
     const retrieval = meta.retrieval as { degraded?: Array<{ stage?: string; reason?: string }> } | undefined;
     return (retrieval?.degraded ?? []).some(d => d.reason === 'embedding_disabled');
   }
@@ -377,6 +459,15 @@ export function recallStagesFor(op: string, result: unknown, meta: Record<string
 }
 
 /**
+ * Ops whose keyword-only run on a brain that turned embeddings off on purpose is not degraded (degraded-stamp.ts
+ * stamps nothing for it either): their notice leaves out the keyword-only stage and the keyword arm finding nothing
+ * (`keyword_zero`, a true negative there), so a call with no other stage gets no `degraded_recall`. `_meta.retrieval`
+ * and recall's `search_degraded` still record that the search was keyword-only.
+ */
+const KEYWORD_ONLY_BY_CHOICE_OPS: ReadonlySet<string> = new Set(['search', 'query', 'find_experts', 'recall']);
+const KEYWORD_ONLY_STAGES: ReadonlySet<string> = new Set(['embed_unavailable', 'keyword_only_no_embedding_provider', 'keyword_zero']);
+
+/**
  * The MCP dispatch producer (one call per successful tool call): the
  * `degraded_recall` notice on search/query/recall/think/context_pack and
  * `source_binding_narrowed` on an empty bound stdio read. Never throws.
@@ -388,10 +479,14 @@ export function recallInteropNotices(
   try {
     const out: Notice[] = [];
     const entries = (meta.retrieval as { degraded?: Array<{ stage?: string; reason?: string }> } | undefined)?.degraded ?? [];
-    const stages = recallStagesFor(op, result, meta, opts.config).map(stage => entries.find(d => d.stage === stage) ?? stage);
+    const optedOut = embeddingOptedOutFor(op, result, meta);
+    const keywordOnlyByChoice = optedOut && KEYWORD_ONLY_BY_CHOICE_OPS.has(op);
+    const stages = recallStagesFor(op, result, meta, opts.config)
+      .filter(stage => !(keywordOnlyByChoice && KEYWORD_ONLY_STAGES.has(stage)))
+      .map(stage => entries.find(d => d.stage === stage) ?? stage);
     const { _meta: _ignored, ...args } = params;
     const coverage = (meta.retrieval as { coverage?: RetrievalCoverage } | undefined)?.coverage;
-    const degraded = degradedRecallNotice(stages, { ...opts, optedOut: embeddingOptedOutFor(op, result, meta), retry: { op, args }, coverage });
+    const degraded = degradedRecallNotice(stages, { ...opts, optedOut, retry: { op, args }, coverage });
     if (degraded) out.push(degraded);
     const narrowed = opts.transport === 'stdio' ? sourceBindingNarrowedNotice(op, params, result, opts.binding) : null;
     if (narrowed) out.push(narrowed);

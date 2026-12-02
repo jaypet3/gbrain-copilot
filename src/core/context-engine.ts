@@ -135,6 +135,11 @@ function hostSessionTarget(raw: unknown): Record<string, string> | null {
   return target.sessionId ? target : null;
 }
 
+/** #8080: an OpenClaw sub-agent session key (`agent:<id>:subagent:<uuid>`, nested lineage included, or a bare `subagent:` key). */
+export function isOpenClawSubagentKey(key: unknown): boolean {
+  return typeof key === 'string' && /^(agent:[^:]+:)?subagent:/i.test(key.trim());
+}
+
 /** Test-only: reset the lazy-load state so a test can re-exercise the load path. */
 export function __resetSdkLoadStateForTests(): void {
   _sdkLoaded = false;
@@ -348,7 +353,7 @@ interface TaskFile {
 
 interface LiveContext {
   /**
-   * ISO local time for `timezone`. NULL when timezone is unknown (e.g., active
+   * Local date and hour for `timezone` (#9998: the hour, so the block holds across turns). NULL when timezone is unknown (e.g., active
    * flight to an airport not in AIRPORT_TZ). Consumers must handle null —
    * emitting a concrete value here when the tz is unknown is the bug class
    * this field-nullability was designed to prevent.
@@ -383,12 +388,18 @@ interface LiveContext {
 
 // ── Context Generation (deterministic, <5ms) ────────────────────────────
 
+/**
+ * #9998: the local hour, never the minute or second. The Live Context block rides in the system prompt ahead of the
+ * whole conversation, so a clock that changed every turn rewrote most of the host's prompt cache on every new message
+ * (169k of a 220k-token prompt on OpenClaw). At hour precision the block stays byte-identical between turns within
+ * the same hour.
+ */
 function getTimeInTz(tz: string): { iso: string; dayOfWeek: string; hour: number } {
   const now = new Date();
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
     year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour: '2-digit',
     hour12: false,
   });
   const parts = fmt.formatToParts(now);
@@ -403,7 +414,7 @@ function getTimeInTz(tz: string): { iso: string; dayOfWeek: string; hour: number
   const abs = Math.abs(offset);
   const offsetStr = `${sign}${String(abs).padStart(2, '0')}:00`;
 
-  const iso = `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${offsetStr}`;
+  const iso = `${get('year')}-${get('month')}-${get('day')}, between ${get('hour')}:00 and ${get('hour')}:59 UTC${offsetStr}`;
   const dayOfWeek = now.toLocaleDateString('en-US', { timeZone: tz, weekday: 'long' });
 
   return { iso, dayOfWeek, hour: localH };
@@ -495,7 +506,7 @@ function formatShortTimeInTz(tz: string): string | null {
   try {
     return new Intl.DateTimeFormat('en-US', {
       timeZone: tz,
-      hour: 'numeric', minute: '2-digit', hour12: true, weekday: 'short',
+      hour: 'numeric', hour12: true, weekday: 'short',
       timeZoneName: 'short',
     }).format(new Date());
   } catch {
@@ -1085,7 +1096,7 @@ export function createGBrainContextEngine(ctx: {
 
   /** compact()-side: spool-first checkpoint over the ladder. Never throws. */
   async function runCompactCheckpoint(params: {
-    sessionId?: unknown; sessionFile?: unknown; sessionTarget?: unknown;
+    sessionId?: unknown; sessionKey?: unknown; sessionFile?: unknown; sessionTarget?: unknown;
   }, deadlineHit: () => boolean = () => false): Promise<Record<string, unknown>> {
     // Host-supplied id, sanitized to the hook lane's charset before ANY
     // filename/key use (pre-landing review, security: OpenClaw session keys
@@ -1123,6 +1134,12 @@ export function createGBrainContextEngine(ctx: {
     // #6268: the session's frozen source rides in the segment NAME, inside the spool.
     const { root, dir, stamp, source } = await (await import('./context/corpus-source.ts')).openSessionCorpus(await engineCorpusDir(cfg), sessionId, { cwd: workspaceDir, harness: 'openclaw' });
     const segName = (hash: string) => segs.segmentFileName(sessionId, hash, stamp);
+    // #8080: a sub-agent session's user turns are its parent agent's brief: the speaker marker precedes its first segment.
+    if (isOpenClawSubagentKey(params.sessionKey) || isOpenClawSubagentKey((params.sessionTarget as { sessionKey?: unknown } | null | undefined)?.sessionKey)) {
+      const speaker = await import('./context/session-speaker.ts');
+      const marked = speaker.bankAsSpeaker(dir, sessionId, { kind: 'agent', principal: speaker.DETECTED_PRINCIPAL, source: 'detected' }, 'openclaw');
+      if (marked.bank !== true) return { status: 'skipped', reason: marked.reason };
+    }
     await recordOpenclawSeat(dir, sessionId, sessionFile ?? target?.storePath ?? null);
     (await import('./context/capture-consent.ts')).recordCaptureIfOff(cfg, `${dir}/${segName(segs.segmentHash(rendered.text))}`, rendered.text, source);
     const w = segs.writeSegment(dir, sessionId, rendered.text, stamp);
@@ -1241,6 +1258,7 @@ export function createGBrainContextEngine(ctx: {
       if (await rung3WriterHeld(pg, sourceId)) return { status: 'banked', reason: 'writer_coordinator_required' };
       if (deadlineHit()) return { status: 'banked', reason: 'deadline' };
       const { runFactsPipeline } = await import('./facts/backstop.ts');
+      const speaker = (await import('./context/session-speaker.ts')).speakerOf(fullPath); // #8080: the session's agent speaker, as the sweep and harvest pass it
       const abort = new AbortController();
       // Inner backstop timer PLUS a poll of the outer compact() deadline —
       // the outer budget started before this rung, so when it wins the race
@@ -1254,6 +1272,7 @@ export function createGBrainContextEngine(ctx: {
           sourceId,
           sessionId,
           source: 'hook:compact',
+          ...speaker,
           mode: 'inline',
           remote: false,
           abortSignal: abort.signal,

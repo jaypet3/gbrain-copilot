@@ -17,7 +17,7 @@ import { ensureWellFormed } from './text-safe.ts';
 import { stripCodeBlocks } from './markdown-code.ts';
 import { maskLinksFence } from './links-fence.ts';
 import { targetTakesVerb } from './link-target-roles.ts';
-import { inSuppressedRange, rolePriorSuppressedRanges } from './machine-sections.ts';
+import { inSuppressedRange, roleTriggerText, rolePriorSuppressedRanges } from './machine-sections.ts';
 import { statedRelationTypes } from './line-grammar.ts';
 import { isValidSourceId } from './source-id.ts';
 import { isDatedTimelineLine, parseInlineCitationTimelineEntries, TIMELINE_LINE_RE, TIMELINE_LINE_RE_CN } from './timeline-citations.ts';
@@ -27,6 +27,7 @@ import { exactSlugCandidates } from './exact-slug-candidates.ts';
 export { EXACT_SLUG_SHAPE_RE, exactSlugCandidates } from './exact-slug-candidates.ts';
 import { SLUG_WORD_CHARS, SLUG_VARIATION_SELECTORS_RE } from './cjk.ts';
 import { foldNonDecomposingLatin } from './latin-fold.ts';
+import { normalizeSlug } from './utils.ts';
 import { isIdentityEntity, sameEntityName } from './entities/resolve.ts';
 // #3190: pack-aware link typing. link-inference imports only manifest-v1
 // (zod) + redos-guard (node:vm) — no cycle back into this module.
@@ -46,6 +47,7 @@ import { buildRelationshipState, relationSemantics, type AssertionTense, type St
 export type LinkExtractionPack = Pick<SchemaPackManifest, 'link_types' | 'frontmatter_links'> & Partial<Pick<SchemaPackManifest, 'page_types'>>;
 
 export { stripCodeBlocks } from './markdown-code.ts';
+import { maskRanges } from './mask-ranges.ts';
 export { parseInlineCitationTimelineEntries, type InlineCitationTimelineCandidate } from './timeline-citations.ts';
 
 /**
@@ -561,20 +563,6 @@ function stripEscapedPipeTail(slug: string): string {
 }
 
 /**
- * Replace the byte ranges with spaces, preserving offsets. Used by
- * extractEntityRefs to prevent the unqualified wikilink regex from
- * matching inside a qualified wikilink span.
- */
-function maskRanges(content: string, ranges: Array<[number, number]>): string {
-  if (ranges.length === 0) return content;
-  const chars = content.split('');
-  for (const [s, e] of ranges) {
-    for (let i = s; i < e && i < chars.length; i++) chars[i] = ' ';
-  }
-  return chars.join('');
-}
-
-/**
  * Resolve a markdown ref's target against the LINKING page's directory when the
  * original link was relative (had one or more `../`). Filesystem markdown links
  * are relative to the file that contains them: `[x](../concepts/x.md)` from a
@@ -616,16 +604,46 @@ function resolveSameDirSlug(pageSlug: string, ref: EntityRef): string {
 }
 
 /**
+ * #6983: page-relative slugs for a `.md` markdown link with a directory
+ * segment and no `/`, `./` or `../` prefix (`[x](notes/a.md)`), in the FS
+ * walker's resolveSlug order: the linking page's directory, then each
+ * ancestor, stopping before the root. The first one that is a page wins; the
+ * root-relative slug resolveMarkdownLinkSlug returns is the fallback, so
+ * wiki-root-relative authoring keeps resolving. Engine-slug links (no `.md`)
+ * stay root-relative. Empty for a root-level page or any other link shape.
+ */
+export function pageRelativeMarkdownSlugs(pageSlug: string, href: string): string[] {
+  const target = href.trim().replace(/#.*$/, '');
+  if (!/\.md$/i.test(target) || /^[./]/.test(target)) return [];
+  const ref = extractEntityRefs(`[link](${href.trim()})`)[0];
+  if (!ref || ref.sameDir || ref.upLevels) return [];
+  const dirs = pageSlug.split('/').slice(0, -1);
+  const slugs: string[] = [];
+  for (let keep = dirs.length; keep > 0; keep--) slugs.push(normalizeSlug(`${dirs.slice(0, keep).join('/')}/${ref.slug}`));
+  return slugs;
+}
+
+/** The raw href of the pass-1 markdown link starting at `index` in `content`. */
+function markdownHrefAt(content: string, index: number): string | null {
+  const re = new RegExp(ENTITY_REF_RE.source, 'y');
+  re.lastIndex = index;
+  const match = re.exec(content);
+  return match ? match[0].slice(match[0].indexOf('](') + 2, -1) : null;
+}
+
+/**
  * The page slug a markdown link `href` on page `pageSlug` points at, resolved
  * exactly as extractPageLinks resolves it (page-relative `./` and `../`,
  * root-relative dir paths, `.md` and `#anchor` stripped). Null when the
- * extractor would emit no link for it. The writer's link validator calls
- * this, so "the validator accepts it" means "the graph links it".
+ * extractor would emit no link for it. A `.md` dir link first tries
+ * pageRelativeMarkdownSlugs, which needs page existence; this is its
+ * fallback. The writer's link validator calls both, so "the validator
+ * accepts it" means "the graph links it".
  */
 export function resolveMarkdownLinkSlug(pageSlug: string, href: string): string | null {
   const ref = extractEntityRefs(`[link](${href})`)[0];
   if (!ref) return null;
-  const target = ref.sameDir ? resolveSameDirSlug(pageSlug, ref) : resolveRelativeSlug(pageSlug, ref).toLowerCase();
+  const target = ref.sameDir ? resolveSameDirSlug(pageSlug, ref) : normalizeSlug(resolveRelativeSlug(pageSlug, ref));
   return target || null;
 }
 
@@ -739,6 +757,7 @@ function makeTypeFor(content: string, pageType: PageType, opts: ExtractPageLinks
   // `content` (stripCodeBlocks and the wikilink mask are length-preserving,
   // so indices line up); idx < 0 / undefined keeps the old behavior.
   const suppressedRanges = rolePriorSuppressedRanges(stripCodeBlocks(content));
+  const roleText = opts.roleText ?? roleTriggerText(content);
   const attendanceRanges = attendanceEvidenceRanges(content);
   const statedType = statedRelationTypes(content, { ...opts.lineGrammar, declaredVerbs: pack?.link_types.map(lt => lt.name) });
   return (ctx, targetSlug, idx, sourceId, bodyReference = true) => {
@@ -772,7 +791,6 @@ function makeTypeFor(content: string, pageType: PageType, opts: ExtractPageLinks
       return decide('mentions', { rule: 'page.meeting' });
     }
     const suppressPrior = idx !== undefined && idx >= 0 && inSuppressedRange(suppressedRanges, idx);
-    const roleText = opts.roleText ?? content;
     const trace = traceLinkType(pageType, ctx, suppressPrior ? undefined : roleText, targetSlug,
       opts.targetType ? targetType ?? null : undefined, bodyReference && idx !== undefined && idx >= 0 ? excerptAnchor(content, idx, 240) : undefined, roleText, !!explain);
     const { type, ...why } = trace;
@@ -988,10 +1006,18 @@ export async function extractBodyLinks(slug: string, content: string, pageType: 
     // Relative markdown links resolve against THIS page's directory (fixes
     // cross-dir edges for nested / subtree-scoped content); absolute refs pass
     // through unchanged. #4995: lowercased (pass-1 markdown + 2a/2b wikilink
-    // refs) — validateSlug stores every slug lowercase on both engines, so a
-    // mixed-case candidate could never resolve. NOT slugifyPath: it strips
+    // refs) — validateSlug stores every slug in normalizeSlug form (lowercase, NFC), so a mixed-case or
+    // decomposed (macOS) candidate could never resolve. NOT slugifyPath: it strips
     // characters validateSlug permits and would mangle a legit put_page slug.
-    const targetSlug = resolveRelativeSlug(slug, ref).toLowerCase();
+    let targetSlug = normalizeSlug(resolveRelativeSlug(slug, ref));
+    // #6983: a `.md` dir link resolves against this page's directory first,
+    // like the FS walker; the root-relative slug stays the fallback.
+    const href = refPass === 0 && resolver.resolveBasenameMatches ? markdownHrefAt(content, idx) : null;
+    const pageRelative = href ? pageRelativeMarkdownSlugs(slug, href) : [];
+    if (pageRelative.length > 0) {
+      const existing = new Set(await resolver.resolveBasenameMatches!(ref.slug.slice(ref.slug.lastIndexOf('/') + 1)));
+      targetSlug = pageRelative.find(s => existing.has(s)) ?? targetSlug;
+    }
     candidates.push({
       targetSlug,
       targetSourceId: ref.sourceId ?? undefined,

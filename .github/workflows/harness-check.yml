@@ -19,7 +19,7 @@
 #
 # Bumping the pin: HARNESS_EVALS_PIN is a commit on harness-evals main. Pick the new main head
 # (git ls-remote https://github.com/garrytan/harness-evals refs/heads/main), set it below, and run the same steps once by hand
-# (docs/ci-event-parity.md#harness-check) against master before merging the bump, so a change on the harness-evals side
+# (docs/ci-event-parity.md#harness-check) against main before merging the bump, so a change on the harness-evals side
 # shows up in a sample run and not in every gbrain pull request. Actions are pinned to commit SHAs; Bun to the version
 # harness-evals' own ci.yml pins.
 name: harness-check
@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  HARNESS_EVALS_PIN: 0a5246d1678e6773c5f39d40c9eecc65c369e09d
+  HARNESS_EVALS_PIN: 7e8d872edb6d121cc7376b1ce415bd04ad1f3bfe
 
 jobs:
   # Event parity: docs/ci-event-parity.md#classification (harness-check.yml): a fork head is refused, a missing token skips.
@@ -65,9 +65,19 @@ jobs:
             exit 0
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
-      - name: Check out this pull request's gbrain
+      - id: checkout
+        name: Check out this pull request's gbrain
         if: steps.gate.outputs.run == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 1
@@ -79,8 +89,11 @@ jobs:
         run: |
           set -euo pipefail
           extraheader="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c "$extraheader" clone -q --filter=blob:none https://github.com/garrytan/harness-evals "$RUNNER_TEMP/harness-evals"
-          git -c "$extraheader" -C "$RUNNER_TEMP/harness-evals" checkout -q --detach "$PIN"
+          # Only the pinned commit, one level deep: a full partial clone took about 115 s of this job (GST-4289).
+          git init -q "$RUNNER_TEMP/harness-evals"
+          git -C "$RUNNER_TEMP/harness-evals" remote add origin https://github.com/garrytan/harness-evals
+          git -c "$extraheader" -C "$RUNNER_TEMP/harness-evals" fetch -q --depth 1 origin "$PIN"
+          git -C "$RUNNER_TEMP/harness-evals" checkout -q --detach FETCH_HEAD
           echo "harness-evals at $(git -C "$RUNNER_TEMP/harness-evals" rev-parse HEAD) (VERSION $(cat "$RUNNER_TEMP/harness-evals/VERSION"))"
       - if: steps.gate.outputs.run == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2

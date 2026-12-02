@@ -172,22 +172,6 @@ function takesFenceRead(page: { body_storage?: BodyStorage | null; compiled_trut
   return isSegmentedPage(page) ? { state: 'segmented' } : readFenceBlocks(page, 'takes');
 }
 
-function parsedTakeToBatchInput(pageId: number, t: ParsedTake): TakeBatchInput {
-  return {
-    page_id: pageId,
-    row_num: t.rowNum,
-    claim: t.claim,
-    kind: t.kind,
-    holder: t.holder,
-    weight: t.weight,
-    since_date: t.sinceDate,
-    until_date: t.untilDate,
-    source: t.source,
-    active: t.active,
-    superseded_by: null,
-  };
-}
-
 const BATCH_SIZE = 100;
 
 /**
@@ -212,7 +196,7 @@ async function upsertProjectedTakes(engine: BrainEngine, rows: TakeBatchInput[],
     const trust = derivedWriteTrust({ channel: 'derive:takes_fence', inputs, projection: true });
     const write = async (tx: BrainEngine) => {
       const decisions = group.map(r => decideTakeWrite({ claim: r.claim, source: r.source }, { sourceId: pages.get(r.page_id)?.source_id ?? 'default',
-        slug: pages.get(r.page_id)?.slug ?? null, payload: { ...r }, input: derivedGateInput(trust), cfg }));
+        slug: pages.get(r.page_id)?.slug ?? null, pageId: r.page_id, payload: { ...r }, input: derivedGateInput(trust), cfg }));
       for (const [i, d] of decisions.entries()) if (d.action !== 'insert') await applyGateDecision(tx, d, { table: 'takes', sourceId: pages.get(group[i].page_id)?.source_id ?? 'default' }, async () => null, tally);
       // W1 #6783 §12 (a): a row that would replace or deactivate a more trusted (or contested) take is not written.
       const held = await guardTakeRows(tx, group.filter((_, i) => decisions[i].action === 'insert').map(r => ({ page_id: r.page_id, row_num: r.row_num, claim: r.claim,
@@ -311,7 +295,7 @@ export async function extractTakesFromFs(
 
     result.pagesWithTakes++;
     for (const t of takes) {
-      buffer.push(parsedTakeToBatchInput(pageId, t));
+      buffer.push(takesPreparation.toCanonicalBatchInput(pageId, t));
       if (buffer.length >= BATCH_SIZE) await flushBatch(engine, buffer, result, dryRun);
     }
   }
@@ -368,13 +352,13 @@ export async function extractTakesFromDb(
     if (covered.has(source_id)) {
       await withUnmanagedBeliefs(engine, source_id, [slug], 'takes_reextract', run => maintenanceTransaction(engine, tx => run(tx, async () => {
         const takes = await reconcilePageTakes(tx, true, page, read, slug, rebuild, false, result);
-        result.takesUpserted += await upsertProjectedTakes(engine, takes.map(t => parsedTakeToBatchInput(page.id, t)), result, tx);
+        result.takesUpserted += await upsertProjectedTakes(engine, takes.map(t => takesPreparation.toCanonicalBatchInput(page.id, t)), result, tx);
       })));
       continue;
     }
     const takes = await reconcilePageTakes(engine, false, page, read, slug, rebuild, dryRun, result);
     for (const t of takes) {
-      buffer.push(parsedTakeToBatchInput(page.id, t));
+      buffer.push(takesPreparation.toCanonicalBatchInput(page.id, t));
       if (buffer.length >= BATCH_SIZE) await flushBatch(engine, buffer, result, dryRun);
     }
   }

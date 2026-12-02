@@ -63,7 +63,7 @@ jobs:
       scale: ${{ steps.dynamic-ci.outputs.scale }}
     steps:
       - id: dynamic-ci
-        uses: trunk-io/dynamic-ci@5bcddbf3615c2b032c21eed1b514c91164bda4a8  # v1 (v0.1.7)
+        uses: trunk-io/dynamic-ci@09739668b8d766d05e3dbf6f3eb0159da6597aaf  # v1 (v0.1.12)
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -82,7 +82,16 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       pages: ${{ steps.plan.outputs.pages }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          sparse-checkout: scripts/scale
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
         with:
           sparse-checkout: scripts/scale
       # Event parity: Bun is needed only by the schedule's trend planner below.
@@ -181,7 +190,14 @@ jobs:
       SCALE_SEED: '1'
       CORPUS_DIR: .context/scale-corpus/${{ matrix.pages }}-seed1
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version: 1.4.4

@@ -11,10 +11,11 @@ import { OperationError, opError } from '../ops/contract.ts';
 import { hostFix, opTransport, readFix } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
 import { resolveEntitySlugWithSource } from '../entities/resolve.ts';
+import { offRulePage } from '../rules/admission.ts';
 import { appendContextNote, type InferredVia } from '../facts/subject-infer.ts';
 import { inferenceNote } from '../facts/subject-infer-write.ts';
 import { resolveDefaultVisibility } from '../facts/visibility.ts';
-import { FACT_WITHDRAWN_MESSAGE, isFactWithdrawn, withdrawnFromDetail } from '../facts/withdrawal.ts';
+import { FACT_WITHDRAWN_MESSAGE, withdrawnFromDetail } from '../facts/withdrawal.ts';
 import { currentSubmissionAuthority } from '../minions/submission-authority.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
 import { authorizeStoredRequest, authorizeWrite, submissionAuthority } from './authority.ts';
@@ -27,6 +28,7 @@ import { authorizeFactsBackstop } from './effect-facts.ts';
 import { admitWriteInTransaction, getWriteRequest, getWriteRequestById, receiptFor } from './journal.ts';
 import { assertPersistenceAccepting, awaitWrite, persistenceConsumerConfig, writeResponse } from './service.ts';
 import { MaintenanceWriteWait } from './maintenance-wait.ts';
+import { CONSUMER_LIVE_MS } from './consumer-heartbeat.ts';
 import { digest, requireUuid, sha256 } from './digest.ts';
 import { isTerminal, type WriteAuthority, type WriteRequest } from './model.ts';
 import type { WriteReceipt } from './types.ts';
@@ -48,7 +50,7 @@ export interface ManagedFactsResult {
 export interface ManagedFactsRefusal { slug: string; code: string; request_id: string }
 export interface ManagedFactOrigin { slug: string; pageId: number; revision: string; }
 export type FrozenExtractedFact = Omit<NewFact, 'embedding' | 'valid_from' | 'valid_until' | 'expired_at'> & {
-  embedding: number[] | null; valid_from: string; valid_until: string | null;
+  embedding: number[] | null; valid_from: string | null; valid_until: string | null;
   /** #5836: a write-time inferred subject dedups exact text only, never superseding or dropping a similar fact. */
   entity_inferred?: InferredVia;
 };
@@ -389,23 +391,41 @@ export async function resumeManagedFacts(engine: BrainEngine, session: ManagedFa
   const stored = await storedBatch(engine, session);
   if (!stored) return null;
   const files = session.fileRefusalRetry ? await followFileRefusals(engine, session, stored) : stored;
-  const rows = session.inputKeyed ? await followWithdrawalRefusals(engine, session, files) : files;
+  const embedded = session.fileRefusalRetry || session.inputKeyed ? await followEmbeddingRefusals(engine, session, files) : files;
+  const rows = session.inputKeyed ? await followWithdrawalRefusals(engine, session, embedded) : embedded;
   return collectManagedFacts(engine, session, session.entityMoveRetry ? await followEntityMoves(engine, session, rows) : rows);
 }
 
-/** Every request journaled under the session's batch key, once its completion receipt validates; null when nothing was accepted. */
+/**
+ * Every request journaled under the session's batch key, once its completion receipt validates; null when nothing was accepted.
+ *
+ * #9302: one admission transaction writes a batch's entity requests and then its completion, which names them
+ * (`children`), so each read here goes through an index: the completion by its request id (the principal's unique
+ * key), its entities by id. A completion whose intent was compacted away keeps only its entity count, and its
+ * entities, journaled just before it, are read walking the principal's journal down from it until that many are found.
+ * With no completion, the batch key is checked on completion rows alone, whose intents are small: the old single
+ * `request_id OR batch key` read could use no index for the JSON arm and detoasted every extract_facts intent the
+ * principal ever journaled (embeddings included), about 14 s a batch on a small instance.
+ */
 async function storedBatch(engine: BrainEngine, session: ManagedFactsSession): Promise<WriteRequest[] | null> {
-  const rows = await engine.executeRaw<WriteRequest>(`SELECT * FROM persistence_requests WHERE operation='extract_facts'
-    AND source_id=$1 AND source_incarnation=$2::uuid AND principal_kind=$3 AND principal_id=$4
-    AND (request_id=$6::uuid OR COALESCE(intent->>'batchKey',outcome->>'batch_key')=$5) ORDER BY sequence`, [session.authority.sourceId, session.authority.sourceIncarnation,
-    session.authority.principal.kind, session.authority.principal.id, session.batchKey, session.completionRequestId]);
-  if (!rows.length) return null;
-  const completion = rows.find(row => row.request_id === session.completionRequestId);
-  if (!completion) throw opError('storage_error', 'The accepted facts batch has no completion receipt.',
-    `Facts batch requests were accepted in source ${session.authority.sourceId} but their completion request ${session.completionRequestId} was never journaled, so the outcome is unconfirmed. Inspect accepted request ${rows[0].request_id} before resubmitting anything.`,
-    { fix: receiptFix(rows[0].request_id) });
+  const journal = (where: string, params: unknown[]) => engine.executeRaw<WriteRequest>(`SELECT * FROM persistence_requests
+    WHERE operation='extract_facts' AND source_id=$1 AND source_incarnation=$2::uuid AND principal_kind=$3 AND principal_id=$4 AND ${where}`,
+    [session.authority.sourceId, session.authority.sourceIncarnation, session.authority.principal.kind, session.authority.principal.id, ...params]);
+  const [completion] = await journal('request_id=$5::uuid', [session.completionRequestId]);
+  if (!completion) {
+    const [orphan] = await journal(`slug='__managed_facts_complete__' AND COALESCE(intent->>'batchKey',outcome->>'batch_key')=$5 ORDER BY sequence LIMIT 1`, [session.batchKey]);
+    if (!orphan) return null;
+    throw opError('storage_error', 'The accepted facts batch has no completion receipt.',
+      `Facts batch requests were accepted in source ${session.authority.sourceId} but their completion request ${session.completionRequestId} was never journaled, so the outcome is unconfirmed. Inspect accepted request ${orphan.request_id} before resubmitting anything.`,
+      { fix: receiptFix(orphan.request_id) });
+  }
   await validateManagedFactsCompletion(engine, session, completion);
-  return rows;
+  const children = (completion.intent as ManagedFactIntent | null)?.children;
+  const count = Number(completion.outcome?.entity_requests);
+  const entities = children ? await journal('id=ANY($5::uuid[])', [children])
+    : await journal(`sequence<$5 AND slug<>'__managed_facts_complete__' AND COALESCE(intent->>'batchKey',outcome->>'batch_key')=$6
+      ORDER BY sequence DESC LIMIT $7`, [completion.sequence, session.batchKey, Number.isInteger(count) ? count : null]);
+  return [...entities, completion].sort((a, b) => Number(a.sequence) - Number(b.sequence));
 }
 
 const isEntityRequest = (row: WriteRequest) => (row.intent?.kind ?? row.outcome?.kind) === 'managed_facts_entity';
@@ -422,6 +442,30 @@ const isEntityRequest = (row: WriteRequest) => (row.intent?.kind ?? row.outcome?
  */
 async function followFileRefusals(engine: BrainEngine, session: ManagedFactsSession, stored: WriteRequest[]): Promise<WriteRequest[]> {
   return followRefusals(engine, session, stored, 'file-refusal-retry', row => row.error_code === 'source_changed', readmitRefusedFacts);
+}
+
+/**
+ * #8526: the same walk for a batch the write owner's consumer refused `embedding_configuration`, typically because it ran
+ * with a stale embedding config. The worker cannot see that consumer's config, so a follow-up is admitted only once no
+ * full consumer that was already running at the refusal is still live (the owner host's, or any when the rows have no
+ * worktree); until then the stored refusal replays and no follow-up is spent. The retained facts re-enter as #7602's do (readmitMovedFacts: current revision,
+ * retained visibility, an unattributed group kept, a deleted or replaced entity left refused), and admission rechecks the
+ * retained signature against the brain's current config, so after a real model change nothing is admitted. No
+ * extraction runs again.
+ */
+async function followEmbeddingRefusals(engine: BrainEngine, session: ManagedFactsSession, stored: WriteRequest[]): Promise<WriteRequest[]> {
+  return followRefusals(engine, session, stored, 'embedding-retry', row => row.error_code === 'embedding_configuration',
+    async (tx, followUp, refused) => await ownerRestartedSince(tx, refused) ? readmitMovedFacts(tx, followUp, refused) : null);
+}
+
+async function ownerRestartedSince(engine: BrainEngine, refused: WriteRequest[]): Promise<boolean> {
+  const worktrees = [...new Set(refused.map(row => row.worktree_id).filter((id): id is string => !!id))];
+  const since = refused.map(row => new Date(row.completed_at ?? row.updated_at ?? 0).getTime()).reduce((a, b) => Math.max(a, b), 0);
+  const [row] = await engine.executeRaw<{ stale: boolean }>(`SELECT EXISTS (SELECT 1 FROM persistence_consumers c
+    WHERE c.mode IN ('full','promoted') AND c.renewed_at>now()-($2::integer*interval '1 millisecond') AND c.started_at<=$3::timestamptz
+      AND (cardinality($1::uuid[])=0 OR c.host_id IN (SELECT owner_host_id FROM persistence_worktrees WHERE id=ANY($1::uuid[])))) AS stale`,
+  [worktrees, CONSUMER_LIVE_MS, new Date(since).toISOString()]);
+  return !row?.stale;
 }
 
 /**
@@ -500,17 +544,17 @@ function sameSignature(a: FactEmbeddingSignature | null | undefined, b: FactEmbe
 }
 
 /**
- * #6048: admit the refused requests' retained facts as `followUp`, or return
- * null (nothing admitted) while any refused page still fails the canonical
- * file check. Each refused request must still be authorized under its stored
- * authority and its page under the current writer grant; facts target the
- * page's current revision and are never wider than the current default
- * visibility. No extraction runs again.
+ * #6048: admit the refused requests' retained facts as `followUp` with
+ * `withdrawn: 'skip'`, or return null (nothing admitted) while any refused page
+ * still fails the canonical file check. Each refused request must still be
+ * authorized under its stored authority and its page under the current writer
+ * grant; facts target the page's current revision and are never wider than the
+ * current default visibility. No extraction runs again.
  */
 async function readmitRefusedFacts(engine: BrainEngine, followUp: ManagedFactsSession, refused: WriteRequest[]): Promise<WriteRequest[] | null> {
   const { sourceId, remote } = followUp.authority;
   const activePack = (await loadActivePackForEngine(engine, { remote, sourceId }).catch(() => null))?.manifest;
-  const privateOnly = await resolveDefaultVisibility(engine) === 'private';
+  const narrowed = await retainedVisibility(engine);
   const entities: ManagedFactsEntityInput[] = [];
   for (const row of refused) {
     await authorizeStoredRequest(engine, row);
@@ -524,8 +568,8 @@ async function readmitRefusedFacts(engine: BrainEngine, followUp: ManagedFactsSe
       throw refusal;
     }
     const { expected_revision: _refusedRevision, facts, ...kept } = row.intent as ManagedFactIntent;
-    entities.push({ slug: row.slug, pageId: page.page.id, intent: { ...kept, batchKey: followUp.batchKey, expected_revision: page.revision,
-      facts: privateOnly ? facts!.map(fact => ({ ...fact, visibility: 'private' as const })) : facts } });
+    entities.push({ slug: row.slug, pageId: page.page.id, intent: { ...kept, batchKey: followUp.batchKey, withdrawn: 'skip', expected_revision: page.revision,
+      facts: facts!.map(narrowed) } });
   }
   return admitManagedFactsBatch(engine, followUp, regroupParts(followUp.batchKey, entities), entities.some(entity => entity.intent.facts!.some(fact => fact.embedding != null)));
 }
@@ -540,7 +584,7 @@ async function readmitRefusedFacts(engine: BrainEngine, followUp: ManagedFactsSe
  */
 async function readmitWithdrawnFacts(engine: BrainEngine, followUp: ManagedFactsSession, refused: WriteRequest[]): Promise<WriteRequest[] | null> {
   const { sourceId } = followUp.authority;
-  const narrowed = await retainedVisibility(engine, sourceId);
+  const narrowed = await retainedVisibility(engine);
   const entities: ManagedFactsEntityInput[] = [];
   for (const row of refused) {
     await authorizeStoredRequest(engine, row);
@@ -549,31 +593,30 @@ async function readmitWithdrawnFacts(engine: BrainEngine, followUp: ManagedFacts
     const { expected_revision: _refusedRevision, facts, ...kept } = row.intent as ManagedFactIntent;
     if (!page && (row.page_id !== null || facts!.some(fact => fact.entity_slug === row.slug))) return null;
     entities.push({ slug: row.slug, pageId: page?.page.id ?? null, intent: { ...kept, batchKey: followUp.batchKey, withdrawn: 'skip',
-      ...(page ? { expected_revision: page.revision } : {}), facts: await Promise.all(facts!.map(narrowed)) } });
+      ...(page ? { expected_revision: page.revision } : {}), facts: facts!.map(narrowed) } });
   }
   return admitManagedFactsBatch(engine, followUp, regroupParts(followUp.batchKey, entities), entities.some(entity => entity.intent.facts!.some(fact => fact.embedding != null)));
 }
 
 /**
- * Retained facts are never wider than the current default visibility. A fact forgotten at its retained visibility keeps
- * that visibility, so preparation skips and counts it; narrowing it to private would re-save a forgotten claim under a
- * visibility the ledger never covered.
+ * Retained facts are never wider than the current default visibility. Every follow-up is admitted with
+ * `withdrawn: 'skip'`, whose preparation and locked validation skip a claim forgotten at any visibility, so a narrowed
+ * fact never re-saves a claim forgotten at its retained visibility.
  */
-async function retainedVisibility(engine: BrainEngine, sourceId: string): Promise<(fact: FrozenExtractedFact) => Promise<FrozenExtractedFact>> {
+async function retainedVisibility(engine: BrainEngine): Promise<(fact: FrozenExtractedFact) => FrozenExtractedFact> {
   const privateOnly = await resolveDefaultVisibility(engine) === 'private';
-  return async fact => privateOnly && fact.visibility !== 'private'
-    && !await isFactWithdrawn(engine, sourceId, fact.visibility ?? 'private', fact.fact, fact.entity_slug ?? null) ? { ...fact, visibility: 'private' } : fact;
+  return fact => privateOnly && fact.visibility !== 'private' ? { ...fact, visibility: 'private' } : fact;
 }
 
 /**
- * #7602: admit the refused requests' retained facts as `followUp` at each entity page's current revision. A request whose
+ * #7602: admit the refused requests' retained facts as `followUp` with `withdrawn: 'skip'` at each entity page's current revision. A request whose
  * page was deleted or replaced since admission is left out and keeps its refusal; null when none is left. Each refused request must still be authorized
  * under its stored authority and its page under the current writer grant; the retained intent is otherwise kept as
  * admitted. No extraction runs again.
  */
 async function readmitMovedFacts(engine: BrainEngine, followUp: ManagedFactsSession, refused: WriteRequest[]): Promise<WriteRequest[] | null> {
   const { sourceId } = followUp.authority;
-  const narrowed = await retainedVisibility(engine, sourceId);
+  const narrowed = await retainedVisibility(engine);
   const entities: ManagedFactsEntityInput[] = [];
   for (const row of refused) {
     await authorizeStoredRequest(engine, row);
@@ -581,8 +624,8 @@ async function readmitMovedFacts(engine: BrainEngine, followUp: ManagedFactsSess
     const page = await engine.readPageSnapshot(row.slug, { sourceId });
     if ((page?.page.id ?? null) !== row.page_id) continue;
     const { expected_revision: _movedRevision, facts, ...kept } = row.intent as ManagedFactIntent;
-    entities.push({ slug: row.slug, pageId: row.page_id, intent: { ...kept, batchKey: followUp.batchKey,
-      ...(page ? { expected_revision: page.revision } : {}), facts: await Promise.all(facts!.map(narrowed)) } });
+    entities.push({ slug: row.slug, pageId: row.page_id, intent: { ...kept, batchKey: followUp.batchKey, withdrawn: 'skip',
+      ...(page ? { expected_revision: page.revision } : {}), facts: facts!.map(narrowed) } });
   }
   if (!entities.length) return null;
   return admitManagedFactsBatch(engine, followUp, regroupParts(followUp.batchKey, entities), entities.some(entity => entity.intent.facts!.some(fact => fact.embedding != null)));
@@ -595,13 +638,18 @@ export async function publishManagedFacts(engine: BrainEngine, session: ManagedF
   if (embedded) await assertManagedFactsEmbedding(engine, session.config, session.embedding);
   const sourceId = session.authority.sourceId;
   const groups = new Map<string, FrozenExtractedFact[]>();
+  const { holdingHome, refuseUnheldFact } = await import('../facts/held-fact-move.ts');
   for (const fact of facts) {
     if (ctx.abortSignal?.aborted) throw new DOMException('Fact extraction was aborted before admission.', 'AbortError');
     if (ctx.notabilityFilter === 'high-only' && fact.notability !== 'high' || ctx.notabilityFilter === 'medium-and-up' && fact.notability === 'low') continue;
-    const resolved = fact.entity_slug ? await resolveEntitySlugWithSource(engine, sourceId, fact.entity_slug) : null;
+    const resolved = offRulePage(fact.entity_slug ? await resolveEntitySlugWithSource(engine, sourceId, fact.entity_slug) : null);
     const entitySlug = resolved && resolved.source !== 'fallback_slugify' ? resolved.slug : null;
-    const slug = entitySlug ?? 'memory/unattributed';
     const attributed = entitySlug ?? (options.attributeFallback && resolved ? resolved.slug : null);
+    // GST-2492: on a strict source a kept fallback entity is held on its holding page (its folder's under a folder rule).
+    const home = !entitySlug && attributed ? await holdingHome(engine, sourceId, attributed) : null;
+    // GST-2635: one no holding page can carry (an exact page rule, an unreadable access state) refuses as remember does, before admission.
+    if (home && 'refused' in home) await refuseUnheldFact(engine, sourceId, attributed!, home.refused, ctx.remote !== false);
+    const slug = entitySlug ?? (home && 'slug' in home ? home.slug : 'memory/unattributed');
     await authorizeWrite(engine, session.authority, 'extract_facts', slug);
     await authorizePageVisibility(engine, session.authority, slug);
     const group = groups.get(slug) ?? [];
@@ -609,7 +657,7 @@ export async function publishManagedFacts(engine: BrainEngine, session: ManagedF
     // #5836: an inferred subject carries its provenance note into the fence cell and the row.
     group.push({ ...fact, entity_slug: attributed, visibility, context: fact.entity_inferred ? appendContextNote(context, inferenceNote(fact.entity_inferred)) : context,
       embedding: fact.embedding ? Array.from(fact.embedding) : null,
-      valid_from: (factEventTime(fact, ctx) ?? new Date()).toISOString(), valid_until: fact.valid_until?.toISOString() ?? null });
+      valid_from: factEventTime(fact, ctx)?.toISOString() ?? null, valid_until: fact.valid_until?.toISOString() ?? null });
     groups.set(slug, group);
   }
   const inputs: ManagedFactsEntityInput[] = [];

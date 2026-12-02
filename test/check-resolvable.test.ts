@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { join } from "path";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import {
   checkResolvable,
@@ -697,6 +697,23 @@ describe("checkResolvable — low-confidence foreign skills dir", () => {
     }
     expect(report.errors.some(i => i.type === "unreachable")).toBe(true);
   });
+
+  test("OpenClaw workspace discovery + prose AGENTS.md at the root + third-party skills: unreachable is a warning; a manifest.json keeps it an error", () => {
+    // An OpenClaw workspace's skills/ can hold only another tool's skills
+    // (OpenClaw loads them natively) under its default prose AGENTS.md.
+    dir = mkdtempSync(join(tmpdir(), "gbrain-openclaw-workspace-"));
+    writeFileSync(join(dir, "AGENTS.md"), "# AGENTS.md\n\nWorkspace instructions, no routing table.\n");
+    const skills = join(dir, "skills");
+    for (const name of ["third-party-one", "third-party-two", "third-party-three", "third-party-four"]) makeSkillWithoutTriggers(skills, name);
+    for (const source of ["openclaw_workspace_home_root", "openclaw_workspace_env_root", "openclaw_workspace_home", "openclaw_workspace_env"] as const) {
+      const report = checkResolvable(skills, { skillsDirSource: source });
+      expect(report.issues.filter(i => i.type === "unreachable").length).toBe(4);
+      expect(report.errors.some(i => i.type === "unreachable")).toBe(false);
+    }
+    writeFileSync(join(skills, "manifest.json"), JSON.stringify({ skills: ["third-party-one", "third-party-two", "third-party-three", "third-party-four"].map(name => ({ name, path: `${name}/SKILL.md` })) }));
+    const strict = checkResolvable(skills, { skillsDirSource: "openclaw_workspace_home_root" });
+    expect(strict.errors.some(i => i.type === "unreachable")).toBe(true);
+  });
 });
 
 describe("missing_file is reported once per skill path, not once per trigger row (wave review)", () => {
@@ -780,6 +797,24 @@ describe("checkResolvable — fixture trees", () => {
       ]);
       expect(report.summary.overlaps).toBe(1);
       expect(report.issues.filter(i => i.type === "mece_gap")).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("checkResolvable — deprecated skills", () => {
+  test("a deprecated manifest skill with no trigger is not unreachable: it loads by name only", () => {
+    const dir = writeSkillTree([
+      { name: "alpha-notes", triggers: ["file an alpha note"] },
+      { name: "old-notes", triggers: ["file an old note"], resolverRow: "old note row" },
+    ]);
+    try {
+      const md = join(dir, "old-notes", "SKILL.md");
+      writeFileSync(md, readFileSync(md, "utf8").replace("description: fixture\n", "description: fixture\ndeprecated: true\n"));
+      const report = checkResolvable(dir);
+      expect(report.issues.filter(i => i.type === "unreachable")).toEqual([]);
+      expect(report.summary).toMatchObject({ total_skills: 2, reachable: 2, unreachable: 0 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

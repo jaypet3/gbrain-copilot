@@ -65,8 +65,14 @@ export interface Hit { rule: Rule; file: string; line: number; text: string }
  * belongs here; it goes through interaction.ts (readLine / promptYesNo).
  */
 export const INTERACTIVE_IO_ALLOW: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'src/commands/hook-policy.ts': {
+    'process.stdin.on': 'harness policy hook payload: bounded stream read under the hook deadline (a hook never blocks the agent)',
+  },
   'src/commands/hook.ts': {
     'process.stdin.on': 'harness hook payload: bounded, fail-open stream read with its own hard timeout (a hook never blocks the agent)',
+  },
+  'src/shadow/child.ts': {
+    createInterface: 'stdin IS the data: the shadow supervisor pipes mirrored reads to its child line by line until EOF',
   },
   'src/commands/watch.ts': {
     createInterface: 'stdin IS the data: transcript turns streamed line by line until EOF or SIGINT',
@@ -259,7 +265,7 @@ function literalProp(obj: ts.ObjectLiteralExpression, name: string): string | un
 /** Read-only invocations a verify step may always name (doctor --only is the canonical one). */
 const STATIC_READ_ONLY = new Set(['doctor', 'errors', 'status', 'get', 'search', 'query', 'list', 'write-request', 'write-requests', 'whoami', 'stats']);
 /** Read-only subcommands of otherwise-mutating commands. */
-const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'engine status',
+const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'backup verify-store', 'engine status',
   // Engine graduation: --status and --plan are zero-mutation (pre-connect; no schema migration, no target DDL).
   'migrate --status', 'migrate --plan',
   // Reads the pack resolution only; never connects without a configured brain (#6090).
@@ -272,6 +278,8 @@ const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources st
   'sources writer failures', 'sync status',
   // GBRA-218: the member listing only reads the members table (the verify step of access_member_* refusals).
   'access member list',
+  // GST-363: the serves view only reads members and config (the verify step of setup_serves_several); `access serves several` stays mutating.
+  'access serves --json',
   // GBRA-218 A2: folder-rule status and listing only read the policy tables and the committed file.
   'access rule status', 'access rule list',
   // GBRA-130 A-25: `--failed` lists held propose_takes pages from the failure ledger; it never extracts or writes.

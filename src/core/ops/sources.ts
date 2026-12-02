@@ -10,7 +10,7 @@ import type { Operation, OperationContext } from './contract.ts';
 import { authTransport, opError } from './contract.ts';
 import { hostFix, hostOnlyError, paramUse } from './op-fix.ts';
 import { isValidSourceId } from '../source-id.ts';
-import { assertSourceInCallerScope, assertSourceInCallerWriteScope, sourceScopeOpts } from './context.ts';
+import { assertSourceInCallerScope, assertSourceInCallerWriteScope, readPolicyOpts, sourceScopeOpts } from './context.ts';
 import { resolveAuthCapabilities, resolveGrantDiagnosis } from '../harness/capabilities.ts';
 
 // --- v0.28: whoami + sources management ---
@@ -27,6 +27,10 @@ function managedLifecycleRefusal(ctx: OperationContext, args: string[]) {
     ['gbrain', ...args],
     'With managed persistence on, adding or removing a source changes the brain\'s writer topology, which only its owner CLI may do.');
 }
+
+/** GBRA-498: what this server supports, so a harness checks once per connection (room: room-aware results, access/room.ts). */
+/** known_names_v1: the brain has known_names, so an unknown_tool for it means this connection's surface leaves it out (whoami is always on the surface). */
+const WHOAMI_FEATURES = { room: true, known_names_v1: true } as const;
 
 const whoami: Operation = {
   name: 'whoami',
@@ -49,14 +53,22 @@ const whoami: Operation = {
       return transport === 'http' ? readinessHttpView(entries) : entries;
     };
     const { accessView, appliedAccessSummary, credentialAccessView, stdioAccessView } = await import('../access/caller.ts');
+    // GBRA-108 ruling d: whether anyone besides the owner holds a member or a member-bound credential here (null when this engine cannot read it).
+    const shared = await (await import('../access/serves.ts')).brainShared(ctx.engine).catch(() => null); // silent-read-ok: null says the engine could not answer, never "not shared"
     // GBRA-231: the view this call is answered under (the shared-agent audience when the harness asserted one), so a
     // model can check it when its harness does not forward _meta.access.
-    const withApplied = async <T extends object>(view: T) => ({ ...view, applied: await appliedAccessSummary(ctx.engine, ctx.auth, [ctx.sourceId, ...(ctx.localFederatedSourceIds ?? [])]) });
+    // GST-2490: and, while the owner opt-in is on, that the owner reads the pages kept to this caller; GBRA-108: and,
+    // while access.members_read_lineage is on, that members read the derived pages of pages listed to them.
+    const withApplied = async <T extends object>(view: T) => ({ ...view, applied: await appliedAccessSummary(ctx.engine, ctx.auth, [ctx.sourceId, ...(ctx.localFederatedSourceIds ?? [])]),
+      ...await (await import('../access/owner.ts')).ownerReadsRestrictedNotice(ctx.engine),
+      ...await (await import('../access/lineage.ts')).membersReadLineageNotice(ctx.engine),
+      // GST-363: and, remotely, what the requester-scope gate does with this connection's reads.
+      requester_scope: await (await import('../access/requester-scope.ts')).requesterScopeView(ctx.engine, (await import('../search/private-visibility.ts')).currentCallerAccess(), ctx.auth, ctx.transport) });
     if (ctx.remote === false) {
       // GBRA-218: a local --as <member> preview reports the member it reads as; the plain local CLI reads every page.
       const access = ctx.applyRemoteReadPolicy && ctx.accessIdentity?.length ? accessView(ctx.accessIdentity, 'as')
         : accessView([], 'none', null, 'The local CLI reads every page; pass --as <member> to preview what a member can read.');
-      return { transport: 'local', scopes: [], access, readiness: readiness('cli') };
+      return { transport: 'local', scopes: [], features: WHOAMI_FEATURES, shared, access, readiness: readiness('cli') };
     }
     // #1061: stdio MCP is remote/untrusted by design but has no per-token
     // auth (local pipe) — a known transport, not a bug. Report it instead of
@@ -70,7 +82,7 @@ const whoami: Operation = {
         if (verified.remote) scopes = verified.grant.scopes;
       } catch { /* no registration: no scopes */ }
       const session = ctx.stdioSurface;
-      return { transport: 'stdio', scopes, ...(session ? { surface: session.surface, surface_source: session.source } : {}), access: await withApplied(await stdioAccessView(ctx.engine)), readiness: readiness('stdio') };
+      return { transport: 'stdio', scopes, features: WHOAMI_FEATURES, shared, ...(session ? { surface: session.surface, surface_source: session.source } : {}), access: await withApplied(await stdioAccessView(ctx.engine, ctx.stdioMember)), readiness: readiness('stdio') };
     }
     if (!ctx.auth) {
       throw opError(
@@ -83,20 +95,35 @@ const whoami: Operation = {
     }
     // Legacy access_tokens reuse `name` as both clientId and clientName, so the
     // transport comes from the verifier-set principal (prefix only as fallback).
+    // GST-2898: where this connection writes and the sources it reads unqualified, resolved (the read-shared switch
+    // included), so an agent can tell the user without learning it from refusals.
+    const { NO_SOURCES } = await import('../source-id.ts');
+    const writeSource = ctx.auth.sourceId && ctx.auth.sourceId !== NO_SOURCES ? ctx.auth.sourceId : null;
+    const sourcesView = {
+      write_source: writeSource,
+      read_sources: ctx.auth.allowedSources ?? (ctx.localFederatedSourceIds?.length ? [...ctx.localFederatedSourceIds] : writeSource ? [writeSource] : []),
+      read_shared: ctx.auth.readShared === true,
+    };
     if (authTransport(ctx.auth) === 'oauth') {
       return {
         transport: 'oauth',
+        features: WHOAMI_FEATURES,
+        shared,
         client_id: ctx.auth.clientId,
         client_name: ctx.auth.clientName ?? ctx.auth.clientId,
+        ...sourcesView,
         ...await resolveAuthCapabilities(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling }),
         access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
       };
     }
     return {
       transport: 'legacy',
+      features: WHOAMI_FEATURES,
+      shared,
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
       expires_at: null,
+      ...sourcesView,
       access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
       grant_diagnosis: await resolveGrantDiagnosis(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling }),
       readiness: readiness('http'),
@@ -368,7 +395,7 @@ const sources_resolve_path: Operation = {
   handler: async (ctx, p) => {
     assertSourceInCallerScope(ctx, p.id as string);
     const { resolveSourcePaths } = await import('../persistence/resolve-paths.ts');
-    return resolveSourcePaths(ctx.engine, p.id as string, (p.paths as unknown[] ?? []).map(String));
+    return resolveSourcePaths(ctx.engine, p.id as string, (p.paths as unknown[] ?? []).map(String), await readPolicyOpts(ctx, { sourceId: p.id as string }));
   },
   cliHints: { name: 'sources_resolve_path', hidden: true },
 };

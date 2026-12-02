@@ -1,7 +1,6 @@
 ---
 name: maintain
 version: 1.1.0
-upstream: maintain@fc834ee
 description: |
   Brain health checks: back-link enforcement, citation audit, filing validation,
   stale info detection, orphan pages, and benchmarks. Use when asked to check
@@ -267,14 +266,21 @@ in `dream.synthesize.last_completion_ts` and is written only when every child
 completed and nothing was deferred (synthesis budget, triage time budget or
 publish pending), never on skipped or failed runs. So under a standing
 backlog the cooldown never applies and synthesize runs every cycle until the
-backlog drains (#6753); it is not a cap of ~2 runs a day. To cap spend, use
+backlog drains (#6753); it is not a cap of ~2 runs a day. The same setting
+also holds a growing transcript: one whose earlier version was synthesized
+within `dream.synthesize.cooldown_hours` is skipped as `resynthesis_cooldown`
+until that window passes, so it is re-synthesized at most about twice a day.
+To cap spend, use
 `dream.synthesize.max_submissions_per_source_per_day`. Explicit `--input` /
-`--date` / `--from` / `--to` invocations bypass cooldown.
+`--date` / `--from` / `--to` invocations bypass cooldown and the hold.
 
-**`--dry-run` semantics:** runs the scored triage pass (judges + caches
-verdicts for new files) but skips the synthesis subagents. NOT zero LLM
-calls — for a zero-call preview from cached scores use
-`gbrain dream retriage --dry-run` instead.
+**`--dry-run` semantics:** runs scored triage but skips synthesis subagents.
+With an inclusive `dream.synthesize.since` cutoff set, a paused or cooling
+phase instead reports `details.since` and candidate counts without triage.
+Set the [cutoff](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/cron-schedule.md#resume-synthesis-without-processing-the-backlog)
+before re-enabling synthesis to keep older transcripts out of both CLI and
+autopilot runs. Without the cutoff, use `gbrain dream retriage --dry-run`
+for a zero-call preview of cached scores.
 
 **Configure synthesize on a fresh brain:**
 ```bash
@@ -303,8 +309,12 @@ a colon (`Source: Summary`) is prose, so the row keeps `source: markdown` and th
 whole text as its summary.
 Note: extracted entries improve structured queries (`gbrain timeline`), not vector search.
 
-### Autopilot check
-Verify autopilot is running:
+### Upkeep and autopilot check
+`gbrain maintain --status` shows the last free-upkeep run, which an open
+`gbrain serve` does while idle; an item serve could not finish in 30 slices is
+listed as parked, and `gbrain maintain --unattended` finishes it. For a brain
+no agent opens most days, offer `gbrain maintain --schedule` (asks consent). On a Postgres brain with a repo,
+verify autopilot:
 ```bash
 gbrain autopilot --status
 ```
@@ -478,9 +488,11 @@ your operational heartbeat.
 
 ### On every heartbeat (hourly or per-session)
 
-Run `gbrain doctor --json` and check for degradation. Report any failing checks
-to the user. Key signals: connection health, schema version, RLS status, embedding
-staleness.
+Run `gbrain doctor --alert --json`. Exit 0: report nothing. Exit 17: report each
+`alert.items` entry with its fix. Exit 18: report only when
+`alert.consecutive_unknown` is 2 or more. Never alert on `health_score`.
+
+When the session-start context carries the nightly-learning line, offer the user the `learned` note; keep or undo items only on their answer (`learned_keep`, `learned_undo`).
 
 ### Weekly maintenance
 
@@ -540,7 +552,7 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
 - `gbrain doctor --remediate` steps marked "requires user agreement" (PROTECTED repairs, paid steps): show the plan and cost, and run with `--yes --include-repairs --expect <plan_hash> --max-usd <n>` (the hash from `--remediation-plan --json`) only after the user agrees; `preview_changed` means the plan moved, so preview and ask again. A step that would exceed the cap is not started.
 - A finding classified `operator_required`: follow its instruction or relay it to the brain host's operator. `consent_required`: ask the user.
 - A writer-coordination refusal (`writer_coordinator_required`, `writer_not_quiesced`, `recovery_required`): inspect `gbrain sources writer status` and hand the blocked recovery to the operator; never claim a checkout or delete a lock.
-- Doctor warns `persistence_terminal_failures`: run its `fix.command` (an active blocker: a recovery record or a sync checkpoint blocker; or an unresolved gbrain-defect class to report with the receipt ids). For the rest of the pile, `gbrain sources writer failures <source> --group-by category` (read-only) groups receipts with a fix and drill-down per group; historical rows need nothing. Never cancel or edit receipts to clear the count. Runbook: [terminal write failures](https://github.com/garrytan/gbrain/blob/master/docs/guides/troubleshooting.md#terminal-write-failures).
+- Doctor warns `persistence_terminal_failures`: run its `fix.command` (an active blocker: a recovery record or a sync checkpoint blocker; or an unresolved gbrain-defect class to report with the receipt ids). For the rest of the pile, `gbrain sources writer failures <source> --group-by category` (read-only) groups receipts with a fix and drill-down per group; historical rows need nothing. Never cancel or edit receipts to clear the count. Runbook: [terminal write failures](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/troubleshooting.md#terminal-write-failures).
 - `gbrain dream` stops on a budget (exit 11): run the printed `resume_command` within the agreed budget.
 
 ## Anti-Patterns

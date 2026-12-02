@@ -114,6 +114,7 @@ export async function selectedEffectPage(engine: BrainEngine, effect: Persistenc
   }
   let slug = effect.data.slug;
   if (effect.data.source_scan || effect.kind === 'withdrawal-mirror') {
+    // The slug order never reaches output: ORDER BY and `slug>$2` both use the default collation, so they agree and the cursor pages through every slug once.
     const [row] = await engine.executeRaw<{ slug: string }>('SELECT slug FROM pages WHERE source_id=$1 AND ($2::text IS NULL OR slug>$2) ORDER BY slug LIMIT 1',
       [effect.source_id, effect.data.after_slug ?? null]);
     slug = row?.slug;
@@ -346,7 +347,11 @@ async function publishGitPage(engine: BrainEngine, effect: PersistenceEffect, bi
   const root = binding.local_path;
   if (!targetedWithdrawalEffect(effect) && !effect.data.source_scan) {
     const target = await singleFileGitTarget(engine, effect, { ...binding, local_path: root }, attempt);
-    if (target !== null) await completeEffect(engine, effect, await publishGitEffect(root, target, opts.signal, hardened, await gitCommitNote(engine, effect), undefined, owner));
+    if (target === null) return;
+    const commits = new Map<string, string>();
+    const outcome = await publishGitEffect(root, target, opts.signal, hardened, await gitCommitNote(engine, effect), undefined, owner, effect.data.expected_hash, commits);
+    await (await import('../git/redact-finish.ts')).settleIfRedacted(engine, root, outcome);
+    await completeEffect(engine, effect, commits.has(target) ? { ...outcome, commit: commits.get(target) } : outcome);
     return;
   }
   // Only a page walk reads snapshots; a single-file effect completes by its recorded hash.
@@ -355,7 +360,9 @@ async function publishGitPage(engine: BrainEngine, effect: PersistenceEffect, bi
     // #7089: a page an earlier attempt committed but failed to push may since have been skipped (its file removed or
     // edited), so a walk that ends while the root is ahead of its upstream pushes before it completes.
     const durable = hardened ?? (await gitDurabilityPolicy(binding, root)).durable;
-    await completeEffect(engine, effect, durable && await gitRootAhead(root, opts.signal) ? await pushGitRoot(root, opts.signal) : {});
+    const pushed = durable && await gitRootAhead(root, opts.signal) ? await pushGitRoot(root, opts.signal) : {};
+    await (await import('../git/redact-finish.ts')).settleIfRedacted(engine, root, pushed);
+    await completeEffect(engine, effect, pushed);
     return;
   }
   attempt.target = snapshot.page.slug;
@@ -395,12 +402,16 @@ async function publishGitPage(engine: BrainEngine, effect: PersistenceEffect, bi
   // hash the mirror recorded writing at this revision, else the rendering measured now (a segmented page's from its
   // segments, unreadPageFile, never held as one string).
   const mirrored = attempt.gate?.files.get(snapshot.page.slug);
-  if (verdict === 'evidence' && (snapshot.page.deleted_at || persistenceFileHash(path) !== (mirrored?.revision === snapshot.revision ? mirrored.hash
-    : content === null ? (await unreadPageFile(engine, snapshot, keep)).hash : fileContentHash(content)))) {
+  const rendered = verdict !== 'evidence' || snapshot.page.deleted_at ? undefined : mirrored?.revision === snapshot.revision ? mirrored.hash
+    : content === null ? (await unreadPageFile(engine, snapshot, keep)).hash : fileContentHash(content);
+  if (verdict === 'evidence' && (snapshot.page.deleted_at || persistenceFileHash(path) !== rendered)) {
     await skipTarget(engine, effect, snapshot, 'withdrawal_not_mirrored');
     return;
   }
-  const result = await publishGitEffect(root, relative(root, path).split(sep).join('/'), opts.signal, hardened, await gitCommitNote(engine, effect), undefined, owner);
+  // #8896: the bytes this walk expects, so its commit is a page write the secret scan skips when the file holds them.
+  const expected = effect.data.approved_file?.slug === snapshot.page.slug ? effect.data.approved_file.expected_sha256
+    : rendered ?? (content === null ? undefined : fileContentHash(content));
+  const result = await publishGitEffect(root, relative(root, path).split(sep).join('/'), opts.signal, hardened, await gitCommitNote(engine, effect), undefined, owner, expected);
   if (result.reason === 'durability_not_enabled') await completeEffect(engine, effect, result);
   else await finishPage(engine, effect, snapshot, result);
 }
@@ -425,13 +436,8 @@ export async function readEmbeddingEffectProjection(engine: BrainEngine, effect:
         { fix: effectStatusFix(effect) });
     }
     const column = prepared.embeddingColumn;
-    const completion = await tx.executeRaw<{ id: number; chunk_text: string; chunk_source: string | null; embedding_input_hash: string | null; embedded: boolean; stamped: boolean }>(`SELECT cc.id,
-      cc.chunk_text, cc.chunk_source, cc.embedding_input_hash,
-      cc.${quoteIdentifier(column.name)} IS NOT NULL AND cc.embedded_at IS NOT NULL AND cc.embedded_text_hash=md5(cc.chunk_text)
-        AND cc.model IS NOT DISTINCT FROM $3 AS embedded,
-      p.embedding_signature=$2 AS stamped
-      FROM content_chunks cc JOIN pages p ON p.id=cc.page_id WHERE p.id=$1 AND ${chunkGenerationFilter('p', 'cc', await chunkManifestReads(engine, tx))}`,
-    [snapshot.page.id, signature, embeddingCompletionModel(column, signature, model)]);
+    const completion = await tx.readEmbeddingCompletion(snapshot.page.id, { signature, model: embeddingCompletionModel(column, signature, model),
+      column, manifest: await chunkManifestReads(engine, tx) });
     // #7172: a vector whose recorded input (#5553: column, model, dimensions, wrapper tier and exact input) is one the
     // current page accepts is current, whatever the page-level signature says; only the stamp is missing, so it is
     // restamped (embedPage) rather than paid for again.
@@ -465,7 +471,7 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   await faultPoint('effect:embedding:page_read', { effectId: effect.id, requestId: effect.request_id, sourceId: effect.source_id });
   // A stale drain or another worker embedding this page finishes first; the projection read below then finds its chunks complete.
   await using pageLease = await acquirePageEmbeddingLease(engine, snapshot.page.id, { signal: opts.signal, whileWaiting: async () => {
-    if (!await renewPersistenceEffectClaim({ executeRaw: engine.executeRawDirect.bind(engine) }, effect)) throw opError('write_claim_lost', 'The embedding claim changed.',
+    if (!await renewPersistenceEffectClaim(engine, effect, { direct: true })) throw opError('write_claim_lost', 'The embedding claim changed.',
       `Another worker took over the embedding of ${snapshot.page.slug} in source ${effect.source_id}; this attempt stops without installing vectors and the owning claim finishes it.`,
       { fix: effectStatusFix(effect) });
   } });
@@ -497,7 +503,7 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     const lease = new AbortController();
     const signal = opts.signal ? AbortSignal.any([opts.signal, lease.signal]) : lease.signal;
     let renewing: Promise<void> | undefined;
-    const renew = () => renewPersistenceEffectClaim({ executeRaw: engine.executeRawDirect.bind(engine) }, effect).then(live => {
+    const renew = () => renewPersistenceEffectClaim(engine, effect, { direct: true }).then(live => {
       if (!live) lease.abort(opError('write_claim_lost', 'The embedding claim changed.',
         `Another worker took over the embedding of ${snapshot.page.slug} in source ${effect.source_id}; this attempt stops without installing vectors and the owning claim finishes it.`,
         { fix: effectStatusFix(effect) }));
@@ -536,11 +542,11 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
     }
     const installed = await engine.transaction(async tx => {
       await guardEffectSource(tx, effect, opts.hostId);
-      const [claim] = await tx.executeRaw<PersistenceEffect>('SELECT state,execution_token FROM persistence_effects WHERE id=$1 FOR UPDATE', [effect.id]);
+      const claim = await tx.lockEffectClaimRow(effect.id);
       if (claim?.state !== 'running' || claim.execution_token !== effect.execution_token) throw opError('write_claim_lost', 'The embedding claim changed.',
         `Another worker took over the embedding of ${snapshot.page.slug} in source ${effect.source_id}; this attempt installed nothing and the owning claim finishes it.`,
         { fix: effectStatusFix(effect) });
-      await tx.executeRaw("SELECT key FROM config WHERE key='embedding_disabled' FOR SHARE");
+      await tx.lockEmbeddingSwitch();
       await assertEmbeddingEffectEnabled(tx, config);
       signal.throwIfAborted();
       await pageLease.assertHeld(tx);
@@ -602,15 +608,15 @@ async function embedSegmentedEffect(engine: BrainEngine, config: GBrainConfig, e
     { fix: effectStatusFix(effect) });
   const embed = opts.embedding?.embed ?? embedBatch;
   const result = await embedSegmentedPage(engine, page, { signature, signal: opts.signal, occurrenceIds: effect.data.occurrence_ids,
-    whileWaiting: async () => { if (!await renewPersistenceEffectClaim({ executeRaw: engine.executeRawDirect.bind(engine) }, effect)) throw claimLost(); },
+    whileWaiting: async () => { if (!await renewPersistenceEffectClaim(engine, effect, { direct: true })) throw claimLost(); },
     embedFn: (texts, o) => withAIInvocationPreflight(async () => {
       opts.signal?.throwIfAborted();
-      if (!await renewPersistenceEffectClaim({ executeRaw: engine.executeRawDirect.bind(engine) }, effect)) throw claimLost();
+      if (!await renewPersistenceEffectClaim(engine, effect, { direct: true })) throw claimLost();
       await assertEmbeddingEffectEnabled(engine, config);
     }, async () => (await embed(texts, { abortSignal: o.abortSignal, maxRetries: 0 })) as Float32Array[]),
     beforeInstall: async tx => {
       await guardEffectSource(tx, effect, opts.hostId);
-      const [claim] = await tx.executeRaw<PersistenceEffect>('SELECT state,execution_token FROM persistence_effects WHERE id=$1 FOR UPDATE', [effect.id]);
+      const claim = await tx.lockEffectClaimRow(effect.id);
       if (claim?.state !== 'running' || claim.execution_token !== effect.execution_token) throw claimLost();
       await assertEmbeddingEffectEnabled(tx, config);
     } });
@@ -668,7 +674,8 @@ async function recordFailure(engine: BrainEngine, effect: PersistenceEffect, err
     if (code === 'embedding_configuration') {
       await failEffect(engine, effect, 'embedding_configuration'); return;
     }
-    if ((code !== 'embedding_storage_unavailable' && isAIInvocationPolicyError(error)) || (error as { tag?: string } | null)?.tag === 'BUDGET_EXHAUSTED') {
+    // #7772: the guard marks whatever the invocation preflight throws as a refusal, the stop signal's abort included; a stopped consumer retries below.
+    if ((code !== 'embedding_storage_unavailable' && !signal?.aborted && isAIInvocationPolicyError(error)) || (error as { tag?: string } | null)?.tag === 'BUDGET_EXHAUSTED') {
       await failEffect(engine, effect, 'embedding_budget_refused'); return;
     }
     if (!signal?.aborted && normalizeAIError(error) instanceof AIConfigError) {
@@ -753,7 +760,7 @@ async function settleDerivedFailures(engine: BrainEngine, derived: DerivedFailur
 /** Waits that say nothing about the target never count toward parking. */
 const CONTENTION_CODES = ['projection_pending', 'revision_conflict', 'writer_busy', 'writer_pool_capacity', 'git_index_locked'];
 // #6305: writer_lock_unavailable is this process failing to open the lock file, not the effect failing; it never parks the effect.
-const DEPENDENCY_CODES = ['recovery_required', 'owner_marker_missing', 'owner_unavailable', 'write_claim_lost', 'queue_capacity', 'write_quota_exhausted', 'write_capacity_backpressure', 'writer_lock_unavailable'];
+const DEPENDENCY_CODES = ['publish_secret_rebuild_unbounded', 'recovery_required', 'owner_marker_missing', 'owner_unavailable', 'write_claim_lost', 'queue_capacity', 'write_quota_exhausted', 'write_capacity_backpressure', 'writer_lock_unavailable'];
 
 /**
  * A scan sets its failing target aside and moves on; a single-target effect,
@@ -885,8 +892,12 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
       await engine.transaction(async tx => {
         await guardEffectSource(tx, effect, opts.hostId);
         if (effect.worktree_id) {
-          const blocked = await tx.executeRaw('SELECT id FROM persistence_requests WHERE worktree_id=$1::uuid AND recovery IS NOT NULL LIMIT 1', [effect.worktree_id]);
-          if (blocked.length) throw recoveryFirst(effect);
+          // GST-1644: an effect that runs without the worktree lock can meet another writer's publication in flight (its
+          // claim live, or committed with its record not yet cleared); that is contention, not a recovery.
+          const [blocked] = await tx.executeRaw<{ publishing: boolean | null }>(`SELECT bool_and(state='running' AND claim_expires_at>now()
+            OR state IN ('committed','conflict','failed','cancelled')) AS publishing FROM persistence_requests WHERE worktree_id=$1::uuid AND recovery IS NOT NULL`, [effect.worktree_id]);
+          if (blocked?.publishing === true && !lock) throw writerBusy(effect);
+          if (blocked && blocked.publishing !== null) throw recoveryFirst(effect);
         }
       }, { pipelineFirst: isPersistenceDeclaration });
       effect = await upgradeWithdrawalEffect(engine, effect, opts.hostId);
@@ -908,7 +919,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
   //
   // #5530: a claimed single-file git effect brings up to 99 more ready
   // single-file git effects of its worktree. Under the worktree lock each path
-  // is validated as before, the group makes one `commit --only`, and every
+  // is validated as before, the group makes one commit, and every
   // root pushes once at the end of the pass. A path failure fails only its
   // effect; a push failure leaves the whole group retryable (the next pass
   // finds nothing to commit and pushes once). Nothing holds a lock or a
@@ -972,8 +983,10 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
       }
       const notes = new Map<string, GitCommitNote>();
       for (const { effect, path } of targets) { const note = await gitCommitNote(engine, effect); if (note) notes.set(path, note); }
+      const commits = new Map<string, string>();
       const outcomes = targets.length ? await commitGitTargets(binding.local_path, targets.map(t => t.path), opts.signal, notes,
-        { writerLock: lock, onReclaim: () => { reclaimed = true; } }) : new Map();
+        { writerLock: lock, onReclaim: () => { reclaimed = true; } },
+        new Map(targets.flatMap(t => t.effect.data.expected_hash === undefined ? [] : [[t.path, t.effect.data.expected_hash] as const])), commits) : new Map();
       const pending = unpushed.get(binding.local_path) ?? { binding, items: [] };
       // #7089: an absent target whose removal an earlier attempt committed (its push failed) joins the push like an
       // unchanged one while the root is ahead of its upstream; on a root that is not ahead it completes without a push.
@@ -983,7 +996,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
         const outcome = outcomes.get(path)!;
         if (outcome instanceof OperationError) await recordFailure(engine, effect, outcome, opts.signal, attempt.target);
         else if (outcome.reason === 'target_absent' && !ahead) await completeEffect(engine, effect, outcome);
-        else pending.items.push({ effect, outcome, target: attempt.target });
+        else pending.items.push({ effect, outcome: commits.has(path) ? { ...outcome, commit: commits.get(path) } : outcome, target: attempt.target });
       }
       for (const effect of committedAtPublication) pending.items.push({ effect, outcome: { git: 'committed', at: 'publication' } });
       if (pending.items.length) unpushed.set(binding.local_path, pending);
@@ -1005,7 +1018,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
     const roots = new Map<string, unknown>();
     const guards = new Map<string, unknown>();
     const mirrors = new Map<string, boolean>();
-    const recorded: PersistenceEffect[] = [];
+    const recorded: { effect: PersistenceEffect; target?: string }[] = [];
     let gates: Map<string, MirrorGate>;
     try { gates = await mirrorGates(engine, effects.map(effect => effect.request_id)); }
     catch (error) { for (const effect of effects) await recordFailure(engine, effect, error, opts.signal); return; }
@@ -1033,12 +1046,12 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
         if (!binding.local_path) { await completeEffect(engine, effect, { git: 'skipped', reason: 'no_repo_configured' }); continue; }
         if (!mirrors.has(effect.source_id)) mirrors.set(effect.source_id, await sourceMirrorReadOnly(engine, effect.source_id));
         if (mirrors.get(effect.source_id)) { await completeEffect(engine, effect, { git: 'skipped', reason: 'mirror_read_only' }); continue; }
-        if (await singleFileGitTarget(engine, effect, { ...binding, local_path: binding.local_path }, attempt) !== null) recorded.push(effect);
+        if (await singleFileGitTarget(engine, effect, { ...binding, local_path: binding.local_path }, attempt) !== null) recorded.push({ effect, target: attempt.target });
       } catch (error) { await recordFailure(engine, effect, error, opts.signal, attempt.target); }
     }
     if (!recorded.length) return;
     try {
-      for (const effect of recorded) await faultPoint(EFFECT_FAULT_POINTS.git, { effectId: effect.id, requestId: effect.request_id, sourceId: effect.source_id });
+      for (const { effect } of recorded) await faultPoint(EFFECT_FAULT_POINTS.git, { effectId: effect.id, requestId: effect.request_id, sourceId: effect.source_id });
       await engine.executeRaw(`UPDATE persistence_effects e SET
         state=CASE WHEN jsonb_array_length(COALESCE(e.data->'parked','[]'::jsonb))>0 THEN 'failed' ELSE 'committed' END,
         error_code=CASE WHEN jsonb_array_length(COALESCE(e.data->'parked','[]'::jsonb))>0 THEN 'targets_parked' END,
@@ -1046,8 +1059,8 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
         outcome=$2::text::jsonb,updated_at=now()
         FROM jsonb_to_recordset($1::text::jsonb) AS t(id bigint,token uuid)
         WHERE e.id=t.id AND e.execution_token=t.token AND e.recovery IS NULL AND ${PERSISTENCE_PROTOCOL_PREDICATE}`,
-      [JSON.stringify(recorded.map(effect => ({ id: String(effect.id), token: effect.execution_token }))), JSON.stringify(DURABILITY_NOT_ENABLED)]);
-    } catch (error) { for (const effect of recorded) await recordFailure(engine, effect, error, opts.signal); }
+      [JSON.stringify(recorded.map(({ effect }) => ({ id: String(effect.id), token: effect.execution_token }))), JSON.stringify(DURABILITY_NOT_ENABLED)]);
+    } catch (error) { for (const { effect, target } of recorded) await recordFailure(engine, effect, error, opts.signal, target); }
   };
   // A deferred effect that requeues itself (a page walk advancing its cursor,
   // or work unblocked by an earlier effect) is claimable again after the flush.
@@ -1116,6 +1129,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
       if (!lock) throw writerBusy(items[0]!.effect);
       pushed = await pushGitRoot(root, opts.signal);
     } catch (error) { failure = error; } finally { await lock?.release(); }
+    await (await import('../git/redact-finish.ts')).settleIfRedacted(engine, root, pushed);
     for (const { effect, outcome, target } of items) {
       try {
         if (!pushed) throw failure;

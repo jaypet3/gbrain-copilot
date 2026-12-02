@@ -81,7 +81,12 @@ Every iteration writes an executed-test receipt (`<out>/receipts/<file>--i<n>/`:
 the receipt, its file list and Bun's JUnit report). The first iteration's
 executed tests are the expected set: a later iteration that does not run one
 of them is an unexpected skip and fails. A `postgres-arm` iteration whose fresh
-database served no transaction fails too (the arm never connected). Each
+database served no transaction fails too (the arm never connected), unless
+its test report records every test as skipped and the file's owning job sets
+its `GBRAIN_TEST_REQUIRE_*` variable, runs it through `run-with-receipt.sh`
+and fails that lane on zero executed tests (the Rust addon that job builds,
+say): that file is not stressed. No other skip rule excuses an arm that never
+connected. Each
 iteration has a 15-minute wall cap (`GBRAIN_STRESS_ITERATION_TIMEOUT_MS`).
 Seeds: iteration `n` exports `GBRAIN_TEST_SEED=<base>+n-1`; the base is
 `--seed` or a hash of the commit and file, and `--randomize` passes it to
@@ -101,14 +106,21 @@ shards.
   their Postgres arms join that night's race hunt. Changed test files are
   never sampled or skipped.
 - **Shards.** Work items (a file's iterations, split when ten exceed the
-  budget) pack into the fewest shards whose measured estimates stay under 25
-  minutes. A file's estimate is its measured stress iteration
+  budget) pack into the fewest shards whose measured estimates stay under 12
+  minutes, so the gate finishes about when the other cheap-tier lanes do. A
+  file's estimate is its measured stress iteration
   (`scripts/stress/iteration-weights.json`, mined from stress shard job logs
   with `bun scripts/stress/gate.ts mine-iterations <log>…`, which merges into
-  the map), else its lane weight, else the lane's p75: a fresh database per
-  iteration can make a stress iteration slower than the file's lane run.
-  There is no shard-count cap; `max-parallel: 12` keeps a large PR
-  from starving other jobs. Shard jobs record results and exit 0 on test
+  the map), else its lane weight, else the lane's p95 (the race hunt uses p75;
+  an unmeasured `*.slow.test.ts` file is planned at a fixed 120 s):
+  a fresh database per iteration can make a stress iteration slower than the
+  file's lane run, and a new file has no history. At p75, a new Postgres-arm
+  file planned at 41 s an iteration ran 145 s and took its shard past the
+  35-minute job timeout (Test run 44139096116).
+  GitHub refuses a job matrix over 256 entries, so a plan past 256 shards is
+  re-planned at the old 25-minute budget, and a plan still past 256 fails the
+  plan job with a named error; `max-parallel: 12` keeps a large PR from
+  starving other jobs. Shard jobs record results and exit 0 on test
   failures; the result job decides, so a planned iteration without a receipt
   fails the check as incomplete.
 - **Failure.** The result names the file, the failing iteration and the
@@ -146,9 +158,10 @@ since the previous night that the gate sampled out. Budget: at most 55-minute
 shards, 6 by default, growing to 12; past that every file runs at least 3
 iterations nightly and the spare capacity rotates by day, so each file still
 reaches 10 iterations within the week. When 3 iterations of every file do not
-fit 12 shards, every file runs 3 in up to 24 shards; the second 12 queue behind
-the first (`max-parallel: 12`), so the night runs longer on the same number of
-concurrent runners. Files are never dropped: what does not
+fit 12 shards, every file runs 3 in up to 36 shards; each further 12 queue
+behind the ones before (`max-parallel: 12`), so the night runs longer on the
+same number of concurrent runners. Listed files take that floor before helper importers, so a
+widely imported helper never pushes a listed arm out. Files are never dropped: what does not
 fit fails the job with "race hunt over budget" and the unrun files. A red
 prints one `::error` line per failing file with its reproduce command, which
 the Test nightly-red issue carries; the response is a repair PR, never a

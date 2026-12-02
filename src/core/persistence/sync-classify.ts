@@ -48,7 +48,9 @@ export interface SyncPathState {
   /** The blob id of the bytes on disk, when read. */
   diskOid: string | null;
   /** The page whose origin is `p`: live, a soft-deleted tombstone, or none. */
-  page: { live: boolean; revision: string; originMatches: boolean } | null;
+  page: { live: boolean; revision: string; originMatches: boolean;
+    /** A tombstone a managed sync deletion made from the file's absence (sync-delete-tombstones.ts), not a person's delete. */
+    syncDeleted?: boolean } | null;
   /** The page's import record (none, or one written before PR 0 without a revision). */
   record: { blobOids: readonly string[]; revision: string | null; parserSame: boolean } | null;
   /** `att(R)`: the page's current revision is file-backed; `hash` is the attested bytes' sha256 when an effect recorded one; `arm1` a committed sync request wrote it. */
@@ -60,8 +62,10 @@ export interface SyncPathState {
   /**
    * An active hold at `p`: whether it is at level `L` in its own domain, re-screen due, or in the retry set. #7199 `unscreened`:
    * a side-`unknown` drift hold an older gbrain wrote before the drift screen compared the page with the file at the baseline commit.
+   * GST-2201 `deletionSide`: a `file_drift` hold on the deletion side (`tombstone_edited`, `purged_differs`, `file_gone`).
+   * GST-2843 `moved`: the hold's basis or drift moved since it was written (`holdBasisMoved`, `movedDriftHolds`).
    */
-  hold: { atLevel: boolean; rescreenDue: boolean; retried: boolean; unscreened?: boolean } | null;
+  hold: { atLevel: boolean; rescreenDue: boolean; retried: boolean; unscreened?: boolean; deletionSide?: boolean; moved?: boolean; retryOnly?: boolean } | null;
   /**
    * A deletion marker at the origin: `deleted` (with the blob ids it held) or `legacy` (the baseline blob of a page deleted
    * before PR 4; `deletion` is the committed deleting request that proves it, and a legacy marker without one settles nothing).
@@ -86,6 +90,13 @@ export interface SyncPathState {
   fullObligation?: boolean;
   /** Under a `storage.keep_db` prefix, on a source that is not mirror-read-only. */
   keepDb: boolean;
+  /**
+   * LC-1 (decision E1): a person's delete of the deleted page at `p` (the tombstone, or the purged page its marker names)
+   * removed its file (`write_through.written`), with no restore since, so the file's bytes on disk again are a restore. A
+   * delete that left the file (`sync.write_through=false`, a read-only mirror, a shared file) has none: that file never
+   * left, and the deletion stands as before. Nor has an owner purge, whose content tombstone refuses the bytes for good.
+   */
+  removedFile?: true;
   /**
    * #7324: a page under a declared `storage.db_only` dir: its database row is canonical, so an absent file is no deletion
    * evidence. #8007: `unknown` while gbrain.yml's storage section is invalid; an absent file is then held, never deleted.
@@ -113,8 +124,15 @@ export interface SyncClassified {
   /** `db_ahead`: `pending` (attested), `db_only` (moved off a recorded revision), `unproven` (no record revision). */
   sub?: 'pending' | 'db_only' | 'unproven';
   /** `drift` and `delete_drift`: the hold's side. `deleted_edited`: its state. */
-  side?: 'both' | 'unknown' | 'deleted';
+  side?: 'both' | 'unknown' | 'database' | 'deleted';
   state?: 'tombstone_edited' | 'purged_differs' | 'file_gone';
+  /**
+   * LC-1 (decision E1): a `deleted_edited` whose file holds the bytes its deleted page had and is back in the checkout after
+   * the delete removed it (a revert, a checkout of the removed file, a commit that re-adds it; `SyncPathState.removedFile`).
+   * It is held like an edited one, so the page comes back only through the file-drift preview the user agrees to. Committed
+   * mode reads the file's dirtiness first, so a removal not committed yet stays `deleted_same`.
+   */
+  restored?: true;
   /** #7130: a `delete_drift` whose file Git never committed (`never_committed`), `.gitignore` excludes, or whose history read did not answer (`origin_unknown`). */
   uncommitted?: 'never_committed' | 'ignored' | 'origin_unknown' | 'storage_invalid';
   /** `db_ahead` `db_only` under keep_db: also gets the DB-wins write. */
@@ -134,6 +152,13 @@ export interface SyncClassified {
   /** G3, a strict source: the class this path gets on a source that is not strict, when Git's verdict differs from it. */
   gitWins?: SyncClass;
 }
+
+/**
+ * #7199 / GST-3328: how many of its file's earlier committed versions a side-`unknown` page is compared with (sync and the
+ * `repair file-drift` preview), and how many distinct blobs of the file's history are read for them: those versions plus
+ * the two a caller can leave out (sync: the imported level and the baseline; the preview: the file at HEAD).
+ */
+export const DRIFT_HISTORY_VERSIONS = 3, DRIFT_HISTORY_DEPTH = DRIFT_HISTORY_VERSIONS + 2;
 
 const CLEAN = new Set<SyncDirtiness | null>(['clean', 'clean_eol', 'clean_lfs']);
 
@@ -157,7 +182,10 @@ type Matched = Omit<SyncClassified, 'inFlight' | 'classAction'>;
  * is at its level and not re-screen due, the pass re-runs it (`held`, `rescreenDue`).
  */
 function firstMatch(s: SyncPathState, strict = false): Matched {
-  if (s.hold && s.hold.atLevel && !s.hold.rescreenDue && !s.hold.retried) return { cls: 'held', settled: true, action: 'none' };
+  // GST-2201: a deletion-side hold an older version raised over a sync-made tombstone whose file came back (tombstone_edited)
+  // is re-run; a hold the import itself raised (invalid frontmatter, a slug conflict) stands.
+  const syncRestored = s.page?.live === false && s.page.syncDeleted === true && s.level !== null && s.hold?.deletionSide === true;
+  if (s.hold && s.hold.atLevel && !s.hold.rescreenDue && !s.hold.retried && !syncRestored) return { cls: 'held', settled: true, action: 'none' };
   const rest = strict ? gitWins(s) : afterHold(s);
   // The re-run is the import the hold refused, where an import is what the level would get anyway (`import`) or changes
   // nothing (`matched`). A level that needs another action (a drift side, a delete proof, a reparse) keeps that class, so
@@ -190,10 +218,22 @@ function afterHold(s: SyncPathState): Matched {
   }
   if (!live && s.level === null) return { cls: 'gone', settled: true, action: 'none' };
   if (!live) {
+    // GST-2201: sync deleted this page because its file was absent; the file is back (a revert, a branch switch, a restore),
+    // so Git is the parent and the file imports over the tombstone, once its committed bytes are clean (uncommitted bytes
+    // take the dirty row). A person's delete keeps the deleted_same and deleted_edited rows.
+    const syncRestored = tombstone && s.page!.syncDeleted === true && s.level !== null;
+    if (syncRestored && (s.mode !== 'committed' || CLEAN.has(s.dirty) || s.dirty === 'deleted')) return { cls: 'import', settled: false, action: 'import' };
     const deletedMarker = s.marker?.kind === 'deleted' ? s.marker : null;
-    if ((tombstone && fileSame) || (deletedMarker && s.level !== null && deletedMarker.blobOids.includes(s.level))) return { cls: 'deleted_same', settled: true, action: 'none' };
-    if ((tombstone || deletedMarker) && !s.published) return { cls: 'deleted_edited', settled: false, action: 'hold', side: 'deleted', state: tombstone ? 'tombstone_edited' : 'purged_differs' };
-    if (s.marker?.kind === 'legacy' && s.marker.deletion && !s.fullObligation && s.level !== null && s.marker.blobOids.includes(s.level)) return { cls: 'legacy_same', settled: true, action: 'none' };
+    const sameBytes = !syncRestored && ((tombstone && fileSame) || (deletedMarker !== null && s.level !== null && deletedMarker.blobOids.includes(s.level)));
+    // LC-1 (decision E1): the deleted page's own bytes back in the checkout after its delete removed them are a restore, which
+    // brings the page back only through the user's yes on the file-drift preview, so it is held like an edited file. A file
+    // the delete never removed, and a removal not committed yet (the file is gone from disk, or differs there, while the
+    // committed level still holds it), stay deleted_same.
+    const restored = sameBytes && s.removedFile === true && (s.mode === 'working' || CLEAN.has(s.dirty) || s.dirty === 'unknown');
+    if (restored) return { cls: 'deleted_edited', settled: false, action: 'hold', side: 'deleted', state: tombstone ? 'tombstone_edited' : 'purged_differs', restored: true };
+    if (sameBytes) return { cls: 'deleted_same', settled: true, action: 'none' };
+    if (!syncRestored && (tombstone || deletedMarker) && !s.published) return { cls: 'deleted_edited', settled: false, action: 'hold', side: 'deleted', state: tombstone ? 'tombstone_edited' : 'purged_differs' };
+    if (!syncRestored && s.marker?.kind === 'legacy' && s.marker.deletion && !s.fullObligation && s.level !== null && s.marker.blobOids.includes(s.level)) return { cls: 'legacy_same', settled: true, action: 'none' };
   }
   if (s.mode === 'committed' && s.tree !== null && !CLEAN.has(s.dirty) && s.dirty !== 'deleted') {
     const absorbed = (s.tree !== null && !!s.record && s.record.blobOids.includes(s.tree)) || (s.diskOid !== null && !!s.record && s.record.blobOids.includes(s.diskOid));
@@ -209,6 +249,10 @@ function afterHold(s: SyncPathState): Matched {
     if (fileSame) {
       const sub = s.attested ? 'pending' : s.record?.revision != null ? 'db_only' : 'unproven';
       const keepDbWrite = sub === 'db_only' && s.keepDb && s.mode === 'committed' && s.dirty === 'clean';
+      // As #7931 for legacy_unverified: a hold someone asked to re-screen (`sources retry-held`, a `release_hold` apply) re-runs as
+      // database-side drift, whose import runs only when the file holds the page; otherwise it is held again. A pending door
+      // write and a storage.db_only page keep the database copy, so their retried hold stays db_ahead.
+      if (s.hold?.retried && !keepDbWrite && sub !== 'pending' && !s.dbOnly) return { cls: 'drift', settled: false, action: 'hold', side: 'database' };
       return { cls: 'db_ahead', settled: true, action: keepDbWrite ? 'keep_db' : 'none', sub,
         ...(keepDbWrite ? { keepDbWrite: true as const } : {}), ...(s.episodeUnsatisfied && sub !== 'pending' ? { fullSkipped: true as const } : {}) };
     }
@@ -247,8 +291,13 @@ function gitVerdict(state: SyncPathState): Matched {
   const wins = (match: Matched): Matched => match;
   switch (rest.cls) {
     // G8a: a page no import record proves (legacy_unverified, typically the unknown side of a held drift) takes the commit too.
-    case 'drift': case 'keep_db': case 'deleted_edited': case 'legacy_unverified': return wins({ cls: 'import', settled: false, action: 'import' });
-    case 'db_ahead': return rest.sub === 'pending' ? rest : wins({ cls: 'import', settled: false, action: 'import' });
+    // LC-1: a restored file of a deleted page keeps its deletion here, as before: the commit alone cannot tell a restore from
+    // a removal the worktree has not committed yet.
+    case 'deleted_edited': return rest.restored ? { cls: 'deleted_same', settled: true, action: 'none' } : wins({ cls: 'import', settled: false, action: 'import' });
+    case 'drift': case 'keep_db': case 'legacy_unverified': return wins({ cls: 'import', settled: false, action: 'import' });
+    // GST-2519: a page under a declared storage.db_only dir is canonical in the database, so a version the database moved to
+    // while Git did not move stays, as on a source that is not strict.
+    case 'db_ahead': return rest.sub === 'pending' || state.dbOnly === true ? rest : wins({ cls: 'import', settled: false, action: 'import' });
     case 'delete': case 'delete_drift':
       if (state.originEvidence === undefined || rest.uncommitted === 'storage_invalid') return rest;
       if (state.originEvidence !== 'committed') return wins({ cls: 'kept', settled: true, action: 'none' });

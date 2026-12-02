@@ -9,7 +9,7 @@
 
 > **Do not use the installation commands in this historical spec.** The bare
 > npm package named `gbrain` is unrelated to this project. Current installation
-> uses `bun install -g github:garrytan/gbrain` or a source clone; follow
+> uses `bun install -g github:jaypetez/gbrain-copilot` or a source clone; follow
 > [the current install guide](INSTALL.md). The original design below is retained.
 
 ## What this is

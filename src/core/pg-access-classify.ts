@@ -45,6 +45,7 @@ import {
   isSupabasePoolerUrl,
 } from './supabase-pooler-url.ts';
 import { extractProjectRef } from './supabase-admin.ts';
+import { CODES } from './error-registry.ts';
 
 /**
  * APPEND-ONLY. Consumers switch exhaustively with a `never` sentinel
@@ -68,6 +69,8 @@ export type PgAccessReason =
   | 'schema_missing'      // 42P01 / 42703 missing relation or column
   | 'pgvector_missing'    // vector extension absent
   | 'storage_corrupt'     // XX000/XX001/XX002: torn TOAST value, catalog/tuple damage (#5216, #4738)
+  | 'storage_interrupted' // XX000 relation-file open/read failed with EINTR ("Interrupted system call"): a host I/O fault, not damaged data
+  | 'tls_required_default' // postgres_tls_required: gbrain's TLS default met a non-local server without TLS
   | 'unknown';
 
 export type PgAccessFix =
@@ -163,7 +166,10 @@ interface ReasonRow {
   /** Code-prefix matches (e.g. every 08xxx connection SQLSTATE). */
   codePrefixes?: string[];
   patterns?: RegExp[];
-  remediation: string;
+  /** Left out only on a row for a gbrain-coded error (or one naming `advice`): its advice is that code's error-registry suggestion. */
+  remediation?: string;
+  /** The error-registry code whose suggestion advises a row matched on a raw Postgres message, whose SQLSTATE has no registry entry. */
+  advice?: keyof typeof CODES;
   /** E10: the same advice without Supabase specifics, used when the configured URL is not a Supabase host. */
   plainRemediation?: string;
   fix?: PgAccessFix;
@@ -179,6 +185,17 @@ interface ReasonRow {
  * second person, never preachy.
  */
 const REASON_ROWS: ReadonlyArray<ReasonRow> = [
+  {
+    reason: 'tls_required_default',
+    transient: false,
+    codes: ['postgres_tls_required'],
+  },
+  {
+    reason: 'storage_interrupted',
+    transient: false,
+    patterns: [/could not (?:open file|read blocks? [^\n]*?in file) "[^"\n]+"[^\n]*: Interrupted system call/i],
+    advice: 'pg_storage_interrupted',
+  },
   {
     reason: 'storage_corrupt',
     transient: false,
@@ -406,7 +423,8 @@ export function classifyPgAccessError(err: unknown, ctx?: PgAccessContext): PgAc
       transient: row.transient,
       sqlstate: looksLikeSqlstate(code),
       message,
-      remediation: ctx?.url && !looksLikeSupabase(ctx.url) && row.plainRemediation ? row.plainRemediation : row.remediation,
+      remediation: ctx?.url && row.plainRemediation && (!looksLikeSupabase(ctx.url) || (row.reason === 'dns_failed' && isSupabasePoolerUrl(ctx.url))) ? row.plainRemediation
+        : row.remediation ?? (CODES as Record<string, { suggestion?: string }>)[row.advice ?? code ?? '']?.suggestion ?? UNKNOWN_REMEDIATION,
       fix: contextualFix(row.reason, ctx?.url) ?? row.fix,
       supabase: supabaseHints(ctx?.url, row.reason),
       brainId: ctx?.brainId,

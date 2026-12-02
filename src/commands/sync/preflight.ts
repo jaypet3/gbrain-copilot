@@ -7,7 +7,7 @@
  * phases drain.
  */
 import { existsSync, realpathSync } from 'fs';
-import { resolve as pathResolve, join } from 'path';
+import { dirname, resolve as pathResolve, join } from 'path';
 import { chunkerStamp } from '../../core/chunkers/code.ts';
 import { currentCompanyBrainSync } from '../../core/company-brain/profile.ts';
 import { serr, slog } from '../../core/console-prefix.ts';
@@ -403,14 +403,11 @@ async function validateSourceRepoState(engine: BrainEngine, opts: SyncOpts, repo
     const { recloneIfMissing, isOwnedClone, unownedHint } = await import(
       '../../core/sources-ops.ts'
     );
-    const cfgRows = await engine.executeRaw<{ local_path: string | null; config: unknown }>(
-      `SELECT local_path, config FROM sources WHERE id = $1`,
-      [opts.sourceId],
-    );
+    const sourceRow = await engine.getSource(opts.sourceId);
     const cfg =
-      typeof cfgRows[0]?.config === 'string'
-        ? (JSON.parse(cfgRows[0].config as string) as Record<string, unknown>)
-        : ((cfgRows[0]?.config ?? {}) as Record<string, unknown>);
+      typeof sourceRow?.config === 'string'
+        ? (JSON.parse(sourceRow.config as string) as Record<string, unknown>)
+        : ((sourceRow?.config ?? {}) as Record<string, unknown>);
     // #4899: EVERY caller that is not the `--all` fan-out passes no strategy —
     // the autopilot freshness lane (commands/autopilot.ts -> jobs.ts), the dream
     // cycle (core/cycle.ts), the MCP `sync` op (core/operations.ts) and the
@@ -423,21 +420,21 @@ async function validateSourceRepoState(engine: BrainEngine, opts: SyncOpts, repo
     // soft-deleted.
     //
     // Resolve the source's own strategy when the caller states none. An explicit
-    // --strategy still wins, so the `--all` fan-out and the CLI flag are unchanged.
-    if (opts.strategy === undefined && typeof cfg.strategy === 'string') {
-      const persisted = cfg.strategy;
-      if (persisted === 'markdown' || persisted === 'code' || persisted === 'auto') {
-        // Assign the PROPERTY, never `opts = {...opts}`: this block runs inside
-        // `if (opts.sourceId)`, and replacing the object discards that narrowing,
-        // so three downstream call sites stop compiling.
-        opts.strategy = persisted;
-      }
-    }
+    // --strategy still wins for what the run imports, so the `--all` fan-out and
+    // the CLI flag are unchanged; #10649: the stored one still decides which
+    // pages the source keeps (persistedStrategy).
+    const persisted = cfg.strategy === 'markdown' || cfg.strategy === 'code' || cfg.strategy === 'auto' ? cfg.strategy : undefined;
+    // Assign the PROPERTY, never `opts = {...opts}`: this block runs inside
+    // `if (opts.sourceId)`, and replacing the object discards that narrowing,
+    // so three downstream call sites stop compiling.
+    if (opts.strategy === undefined) opts.strategy = persisted;
+    // An unset stored strategy selects as 'markdown' (classifySync).
+    opts.persistedStrategy = opts.strategy !== undefined && opts.strategy !== (persisted ?? 'markdown') ? persisted ?? 'markdown' : undefined;
     const remoteUrl = typeof cfg.remote_url === 'string' ? cfg.remote_url : null;
     if (remoteUrl) {
       const ownSrc = {
         id: opts.sourceId,
-        local_path: cfgRows[0]?.local_path ?? repoPath,
+        local_path: sourceRow?.local_path ?? repoPath,
         config: cfg,
       };
       const state = validateRepoState(repoPath, remoteUrl);
@@ -546,6 +543,11 @@ async function discoverSyncGitRoot(
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- repoPath is the operator-configured local sync repo (sync is localOnly) and '.git' is a constant name
     } else if (existsSync(join(repoPath, '.git'))) {
       throw err;
+    } else if (enclosingGitEntry(repoPath)) {
+      // GST-2767: a brain dir inside an unreadable repository (dubious ownership, a broken .git above it) must not get
+      // a nested repository of its own that shadows the outer one.
+      const entry = enclosingGitEntry(repoPath)!;
+      throw new Error(`${(err as Error).message} ${entry} sits above it and git cannot open it, so gbrain will not create a repository inside it: run git -C ${dirname(entry)} status to see why git refuses it, fix or remove it, then rerun the sync.`);
     } else {
       serr(`[gbrain] auto-recovery: git-initializing brain dir ${repoPath} (no git repo found).`);
       await gitAsync(repoPath, ['init', '--quiet']);
@@ -554,6 +556,13 @@ async function discoverSyncGitRoot(
     }
   }
   return gitContextRoot;
+}
+
+/** The `.git` entry a folder above `repoPath` (through any link in it) holds, or null. */
+function enclosingGitEntry(repoPath: string): string | null {
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- repoPath is the operator-configured local sync repo and '.git' is a constant name
+  for (let at = dirname(realpathSync(repoPath)); dirname(at) !== at; at = dirname(at)) if (existsSync(join(at, '.git'))) return join(at, '.git');
+  return null;
 }
 
 /** Detached-HEAD / origin detection, the bookmark read, the git pull and HEAD (with the unborn-HEAD self-heal). */
@@ -951,6 +960,7 @@ async function resolveWorkingTreeScope(
   const metafilePage = metafilePagePredicate(metafilePages,
     firstMetafileHead(diskMetafileHeads(gitContextRoot), gitMetafileHeads(gitContextRoot, commits).read), scopeRel);
   const syncOpts = { strategy: opts.strategy, includeHidden: opts.includeHidden, metafilePage };
+  if (scoped) Object.assign(syncOpts, { scopeRel });
 
   // Filtered working-tree counts. Renames decompose as add(to) + delete(from)
   // — the same decomposition the import path applies — so a rename-only dirty
@@ -1079,6 +1089,8 @@ async function computeFilteredDelta(
   // metafile is left untouched (matching the #1433 metafile-skip invariant).
   // #774: a rename whose destination LEFT the scope is the same class — the
   // old page's backing file is gone from this source's slice of the repo.
+  // #10649: under a one-off --strategy, the stored strategy still decides which pages the source keeps; a file removed from Git still retires its page.
+  const kept = (p: string) => opts.persistedStrategy !== undefined && isSelectedForRun(p, { ...syncOpts, strategy: opts.persistedStrategy });
   const renamedToUnsyncable = manifest.renamed
     .filter(r => inScope(r.from) && isSelectedForRun(r.from, syncOpts) &&
       !(inScope(r.to) && isSelectedForRun(r.to, syncOpts)) &&
@@ -1100,7 +1112,7 @@ async function computeFilteredDelta(
       // out here would orphan those rows (searchable forever). Mirror of the
       // metafile carve-out, in the opposite direction.
       ...manifest.deleted.filter(p => inScope(p) &&
-        (isSelectedForRun(p, syncOpts) || unsyncableReason(p, syncOpts) === 'malformed-path')),
+        (isSelectedForRun(p, syncOpts) || kept(p) || unsyncableReason(p, syncOpts) === 'malformed-path')),
       ...renamedToUnsyncable,
     ]),
     renamed: manifest.renamed.filter(r => inScope(r.to) && !excluded(r.to) && isSelectedForRun(r.to, syncOpts)),

@@ -39,6 +39,8 @@ import type { Action } from '../agent-output.ts';
 import { bindOrigin } from './origin-guard.ts';
 import { segmentedOutcome } from './searchable.ts';
 import { isQuarantined } from '../quarantine.ts';
+import { assertPlainDirectoryFileInStep, recordPlainDirectoryAgreement } from './plain-directory-drift.ts';
+import { READERS_FIX_EFFECT } from './readers-request.ts';
 
 export type ImportPack = { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string>; aliases?: ReadonlyArray<string> }> };
 /** A Markdown file over the single-string ceiling, journaled by reference: the preparer streams and verifies it (Wave B). */
@@ -48,6 +50,8 @@ export interface ManagedImportIntent extends Record<string, unknown> {
   kind: 'managed_file_import'; slug: string; content?: string; body_ref?: ManagedImportBodyRef; sourcePath: string; path?: string;
   inputPath: string; inputHash: string; targetHash: string | null;
   ownerEpoch: string; expected_revision?: string; noEmbed: boolean; activePack?: ImportPack;
+  /** #8079: a plain-directory sync's import, which never replaces a page a database-only write made (plain-directory-drift.ts). */
+  plainDirectorySync?: true;
 }
 
 const reimportFix = (inputPath: string, sourceId: string): Action => ({
@@ -91,6 +95,9 @@ function managedImportRefusal(refusal: ContentRefusal, sourcePath: string): Oper
     : refusal.code === 'content_rejected' ? `Remove the matched junk from ${sourcePath}, then import it again.`
     : refusal.code === 'write_gate_rejected' ? `The write gate refuses ${sourcePath} (external instruction-like content under write_gate.external_mode=reject); tell the user, the decision is theirs.`
     : refusal.code === 'visibility_noncanonical' ? `Write visibility: private on its own frontmatter line of ${sourcePath} (lowercase key and value), then import it again.`
+    : refusal.code === 'readers_noncanonical' ? `Write the readers key of ${sourcePath} as readable_by (lowercase, with an underscore) on its own frontmatter line, remove any other spelling, then import it again. ${READERS_FIX_EFFECT}`
+    : refusal.code === 'tag_too_long' ? `Shorten the tag the message names in ${sourcePath}, or split it into shorter tags, then import it again.`
+    : refusal.code === 'slug_too_long' ? `Move ${sourcePath} to a shorter path (or give it a shorter slug: line) so its slug is at most 255 characters, then import it again.`
     : `Fix line ${refusal.line ?? '?'} of ${sourcePath}${refusal.key ? ` (key "${refusal.key}")` : ''}: one line per key with its whole value quoted. Run gbrain frontmatter validate on the file to see every problem, then import it again.`;
   return contentRefusalError(refusal, suggestion, { legacy_error: 'invalid_params' });
 }
@@ -265,6 +272,7 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
   if (ready.slug !== row.slug || ready.observedRevision !== (snapshot?.revision ?? null)) throw opError('revision_conflict', 'The import identity changed during preparation.',
     `Page ${row.slug} in source ${row.source_id} changed while import request ${row.request_id} was prepared, so it published nothing. Import ${p.sourcePath} again against the current page.`,
     { fix: reimportFix(p.inputPath, row.source_id) });
+  if (p.plainDirectorySync && snapshot && !ready.noop) await assertPlainDirectoryFileInStep(engine, row.source_id, row.source_incarnation, snapshot, p.inputPath);
   if (!image && !ready.parsedPage) throw opError('invalid_params', 'The text import lost its prepared page.',
     `Preparing ${p.sourcePath} for import request ${row.request_id} in source ${row.source_id} produced no page, so nothing was published. Read the receipt and report it to the user if importing the file again fails the same way.`,
     { fix: receiptFix(row) });
@@ -280,6 +288,8 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
     apply: async tx => {
       const applied = await ready.apply(tx);
       await bindOrigin(tx, { sourceId: row.source_id, slug: row.slug, sourcePath: p.sourcePath });
+      // #8079: a plain-directory file that only rewrites to the page's own canonical form agrees with the page.
+      if (p.plainDirectorySync && snapshot && ready.noop) await recordPlainDirectoryAgreement(tx, row.source_id, row.source_incarnation, snapshot);
       if (project) {
         // The coordinator proved the base revision under its page guard (importFromContent `coordinated`); this is the
         // one read of the page after its last page write (the projections and the seal leave its revision unchanged):
@@ -303,10 +313,15 @@ export async function prepareManagedImportMutation(engine: BrainEngine, row: Wri
   return mutation;
 }
 
+/** Two source paths name the same file; on Windows either separator spelling matches (#9118). */
+export function sameSourcePath(a: string, b: string, separator: string = sep): boolean {
+  return separator === '\\' ? a.replaceAll('\\', '/') === b.replaceAll('\\', '/') : a === b;
+}
+
 /** The admitted page is still the import's base: its revision, its id and the file it maps to. */
 function assertImportBaseSnapshot(row: WriteRequest, p: ManagedImportIntent, snapshot: PageSnapshot | null): void {
   assertPageRevision(snapshot, { expectedRevision: p.expected_revision ?? null }); // null: admitted against an absent page; still a revision_conflict if one appeared (#5385)
-  if ((snapshot?.page.id ?? null) !== row.page_id || snapshot?.page.source_path && snapshot.page.source_path !== p.sourcePath) {
+  if ((snapshot?.page.id ?? null) !== row.page_id || snapshot?.page.source_path && !sameSourcePath(snapshot.page.source_path, p.sourcePath)) {
     throw opError('page_identity_changed', 'The imported path no longer names the accepted page.',
       `Page ${row.slug} in source ${row.source_id} was replaced, removed, or now maps to a different file than ${p.sourcePath}, so import request ${row.request_id} published nothing. Read the page before importing the file again.`,
       { fix: readFix(`Shows which page holds ${row.slug} in source ${row.source_id} now, with its source path and revision.`,
@@ -350,6 +365,7 @@ async function prepareStreamedManagedImport(engine: BrainEngine, row: WriteReque
   if (prepared.slug !== row.slug || prepared.observedRevision !== (snapshot?.revision ?? null)) throw opError('revision_conflict', 'The import identity changed during preparation.',
     `Page ${row.slug} in source ${row.source_id} changed while import request ${row.request_id} was prepared, so it published nothing. Import ${p.sourcePath} again against the current page.`,
     { fix: reimportFix(p.inputPath, row.source_id) });
+  if (p.plainDirectorySync && snapshot && !prepared.noop) await assertPlainDirectoryFileInStep(engine, row.source_id, row.source_incarnation, snapshot, p.inputPath);
   const mutation: PreparedMutation = { observedRevision: prepared.observedRevision, noop: prepared.noop,
     trust: await ownerImportTrust(engine, row, prepared.frontmatter, p.sourcePath), deferEmbedding: p.noEmbed,
     validate: async tx => { await checkPlacement(tx); await prepared.validate(tx); },

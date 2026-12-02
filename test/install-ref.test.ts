@@ -47,6 +47,13 @@ describe('install ref lint', () => {
     expect(driftIn('src/x.ts', 'const a = `github:jaypetez/gbrain-copilot#v${v}`; const b = INSTALL_PIN;')).toEqual([]);
   });
 
+  test('behavior-changes.d rows are held to the TypeScript rule, because the release folds their text into TypeScript', () => {
+    const row = 'Run bun install -g github:jaypetez/gbrain-copilot#main, then fetch https://raw.githubusercontent.com/jaypetez/gbrain-copilot/main/BOOTSTRAP_FOR_AGENTS.md\n';
+    expect(driftIn('behavior-changes.d/x_1.md', row, 'main')).toHaveLength(2);
+    expect(rewriteText('behavior-changes.d/x_1.md', row, 'main')).toBe(row);
+    expect(driftIn('behavior-changes.d/README.md', row, 'main')).toEqual([]);
+  });
+
   test('the setup helper resolves the constant, and --write flips every text surface in one pass', () => {
     expect(driftIn('scripts/setup-in-agent.sh', 'gbrain_install_ref=master\n')).toHaveLength(1);
     const doc = 'github:jaypetez/gbrain-copilot#latest-stable\nraw.githubusercontent.com/jaypetez/gbrain-copilot/latest-stable/BOOTSTRAP_FOR_AGENTS.md\ngbrain_install_ref=latest-stable\ngithub:jaypetez/gbrain-copilot#v1.2.3.4\n';

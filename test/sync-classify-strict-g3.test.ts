@@ -23,6 +23,13 @@ describe('G3: Git wins on a strict source', () => {
     expect(strict(pending)).toEqual(classifySyncPath(pending));
   });
 
+  test('GST-2519: under a declared storage.db_only dir a database version stays; a commit that moved still imports', () => {
+    const declared = { ...dbOnly, dbOnly: true };
+    expect(strict(declared)).toEqual(classifySyncPath(declared));
+    expect(strict(declared)).toMatchObject({ cls: 'db_ahead', settled: true, action: 'none' });
+    expect(strict({ ...gitMoved, page: dbOnly.page, dbOnly: true })).toMatchObject({ cls: 'import', action: 'import', gitWins: 'drift' });
+  });
+
   test('drift on either side imports the commit', () => {
     const both = { ...gitMoved, page: dbOnly.page };
     expect(classifySyncPath(both)).toMatchObject({ cls: 'drift', action: 'hold', side: 'both' });
@@ -51,6 +58,15 @@ describe('G3: Git wins on a strict source', () => {
     const tombstone = { ...gitMoved, page: { live: false, revision: 'R1', originMatches: true } };
     expect(classifySyncPath(tombstone)).toMatchObject({ cls: 'deleted_edited', action: 'hold' });
     expect(strict(tombstone)).toMatchObject({ cls: 'import', action: 'import', gitWins: 'deleted_edited' });
+  });
+
+  test('LC-1: a deleted page\'s own bytes back after its delete removed the file stay deleted_same: Git wins, no consent hold', () => {
+    const tombstone = { ...base, page: { live: false, revision: 'R1', originMatches: true }, removedFile: true as const };
+    expect(classifySyncPath(tombstone)).toMatchObject({ cls: 'deleted_edited', action: 'hold', state: 'tombstone_edited', restored: true });
+    expect(strict(tombstone)).toMatchObject({ cls: 'deleted_same', settled: true, action: 'none' });
+    const purged = { ...base, page: null, record: null, marker: { kind: 'deleted' as const, blobOids: ['B'] }, removedFile: true as const };
+    expect(classifySyncPath(purged)).toMatchObject({ cls: 'deleted_edited', action: 'hold', state: 'purged_differs', restored: true });
+    expect(strict(purged)).toMatchObject({ cls: 'deleted_same', settled: true, action: 'none' });
   });
 
   test('the working tree is invisible: any dirtiness reads as the committed blob', () => {

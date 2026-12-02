@@ -7,6 +7,10 @@ skill already documents: fetch replaces the manual download, and everything
 downstream (redaction, slugging, part-splitting, idempotency) is the exact
 `gbrain transcripts ingest` pipeline.
 
+Agent sessions on this machine (Claude Code, Codex, OpenClaw, Hermes, Grok) need
+no connector: the [conversation archive](conversation-archive.md) keeps them,
+on by default on a personal brain.
+
 Live providers: **ChatGPT** and **Claude**. Perplexity has no live
 connector yet (no transcript adapter) — use the conversation-archive manual
 conversion for it.
@@ -182,6 +186,7 @@ a page is judged and synthesized again only after its text changes.
 | `session_corpus_dir` set, `conversation_pages` unset | corpus files + conversation pages |
 | `gbrain config set dream.synthesize.conversation_pages true` | conversation pages, with or without a corpus dir |
 | `gbrain config set dream.synthesize.conversation_pages false` | corpus files only |
+| `dream.synthesize.since` | if set, discover only pages whose frontmatter date meets the [synthesis cutoff](cron-schedule.md#resume-synthesis-without-processing-the-backlog) |
 
 With neither a corpus dir nor `conversation_pages` set, synthesis is not
 configured; when the source holds conversation pages the phase warns

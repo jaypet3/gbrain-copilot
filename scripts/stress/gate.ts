@@ -33,13 +33,17 @@ import {
 } from './plan.ts';
 
 const ROOT = resolve(import.meta.dir, '..', '..');
-export const GATE_SHARD_BUDGET_MS = 25 * 60_000;
+export const GATE_SHARD_BUDGET_MS = 12 * 60_000;
+export const GATE_UNMEASURED_QUANTILE = 0.95;
+/** GitHub refuses a job matrix over 256 entries; past it the gate re-plans at the old 25-minute budget. */
+export const GATE_MAX_SHARDS = 256;
+export const GATE_FALLBACK_SHARD_BUDGET_MS = 25 * 60_000;
 export const RACE_SHARD_BUDGET_MS = 55 * 60_000;
 export const RACE_BASE_SHARDS = 6;
 export const RACE_MAX_SHARDS = 12;
 export const RACE_MIN_ITERATIONS = 3;
-/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second group that queues behind the first (stress.yml max-parallel 12). */
-export const RACE_FLOOR_MAX_SHARDS = 24;
+/** The 3-iteration floor alone may spill past RACE_MAX_SHARDS into a second and third group of 12 that queue behind the first (stress.yml max-parallel 12). */
+export const RACE_FLOOR_MAX_SHARDS = 36;
 export const EXEMPTION_LABELS = ['master-red', 'flake', 'nightly-red'];
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const BOT = 'github-actions[bot]';
@@ -63,7 +67,7 @@ function liveKeyOnly(root: string): Set<string> {
   return new Set(existsSync(path) ? readFileSync(path, 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')) : []);
 }
 
-function classify(root: string, files: string[], weights: Weights): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number }>; notStressed: NotStressed[] } {
+function classify(root: string, files: string[], weights: Weights, unmeasured = 0.75): { stress: Array<PlanFile & { perIterationMs: number; setupMs: number }>; notStressed: NotStressed[] } {
   const live = liveKeyOnly(root);
   const stress: Array<PlanFile & { perIterationMs: number; setupMs: number }> = [];
   const notStressed: NotStressed[] = [];
@@ -72,7 +76,7 @@ function classify(root: string, files: string[], weights: Weights): { stress: Ar
     const reason = notStressedReason(file, live);
     if (reason) { notStressed.push({ file, reason }); continue; }
     const profile = profileFor(file, { armed: armMode(root, file).armed, postgres: true });
-    const perIterationMs = iterationEstimateMs(file, profile.name, weights);
+    const perIterationMs = iterationEstimateMs(file, profile.name, weights, unmeasured);
     stress.push({ file, profile: profile.name, iterations: DEFAULT_ITERATIONS, estimateMs: 0, perIterationMs, setupMs: profile.prereq ? 180_000 : 0 });
   }
   return { stress, notStressed };
@@ -81,7 +85,7 @@ function classify(root: string, files: string[], weights: Weights): { stress: Ar
 export interface GatePlanInput { event: string; baseSha?: string; headSha?: string; stressFiles?: string; stressBase?: string; stressHead?: string }
 
 /** The PR gate: every changed test file plus helper importers, ten iterations, shards under the budget. */
-export function planGate(root: string, input: GatePlanInput, weights = loadWeights(root)): Plan | { error: string } {
+export function planGate(root: string, input: GatePlanInput, weights = loadWeights(root)): Plan | { error: string; why?: string } {
   let files: string[];
   let helpers: HelperExpansion[] = [];
   let base = input.baseSha ?? '';
@@ -115,8 +119,11 @@ export function planGate(root: string, input: GatePlanInput, weights = loadWeigh
     return emptyPlan('gate', 'not a PR event');
   }
   files = withWrappers(root, files);
-  const { stress, notStressed } = classify(root, files, weights);
-  const shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);
+  const { stress, notStressed } = classify(root, files, weights, GATE_UNMEASURED_QUANTILE);
+  let shards = planShards(stress, DEFAULT_ITERATIONS, GATE_SHARD_BUDGET_MS);
+  if (shards.length > GATE_MAX_SHARDS) shards = planShards(stress, DEFAULT_ITERATIONS, GATE_FALLBACK_SHARD_BUDGET_MS);
+  if (shards.length > GATE_MAX_SHARDS) return { error: `the plan needs ${shards.length} shards of up to ${GATE_FALLBACK_SHARD_BUDGET_MS / 60_000} minutes, past GitHub's ${GATE_MAX_SHARDS}-job matrix limit. Next: split the PR so each part plans ${GATE_MAX_SHARDS} shards or fewer; this head's stress check stays red until then`,
+    why: `GitHub refuses a matrix over ${GATE_MAX_SHARDS} jobs, and stressing only part of the changed files would let the rest land untested` };
   return {
     ...emptyPlan('gate', stress.length ? `${stress.length} file(s) × ${DEFAULT_ITERATIONS} iterations` : 'no changed test files to stress'),
     run: stress.length > 0, diagnostic, base, head, helpers, notStressed, shards,
@@ -155,9 +162,10 @@ export function raceHuntHelperImporters(root: string, since = '26 hours ago'): {
  * of 55 minutes, growing to 12 shards; past that, every file runs at least 3
  * iterations nightly and the spare capacity rotates by day so each file still
  * reaches 10 within the week. When even 3 iterations do not fit 12 shards,
- * every file runs 3 in up to 24 shards, the second 12 queued behind the
- * first. Files are never dropped: what does not fit is `unrun` and the job
- * fails "race hunt over budget".
+ * every file runs 3 in up to 36 shards, each further 12 queued behind the
+ * ones before. Listed files take the floor before helper importers, so a widely
+ * imported helper can never push a listed arm out. Files are never dropped:
+ * what does not fit is `unrun` and the job fails "race hunt over budget".
  */
 export function planRaceHunt(root: string, opts: { day: number; extra?: string[]; diagnostic?: boolean }, weights = loadWeights(root)): Plan {
   const list = readArmsList(root);
@@ -183,7 +191,8 @@ export function planRaceHunt(root: string, opts: { day: number; extra?: string[]
     } else {
       depth = new Map();
       const floor: typeof stress = [];
-      for (const f of stress) {
+      const listed = new Set(list.files);
+      for (const f of [...stress].sort((a, b) => Number(!listed.has(a.file)) - Number(!listed.has(b.file)))) {
         if (planShards([...floor, f], RACE_MIN_ITERATIONS, RACE_SHARD_BUDGET_MS).length <= RACE_FLOOR_MAX_SHARDS) { floor.push(f); depth.set(f.file, RACE_MIN_ITERATIONS); } else unrun.push(f.file);
       }
     }
@@ -402,8 +411,8 @@ export function buildReport(r: ReportInput): { summary: string; errors: string[]
     errors.push(`${missing.length} planned work item(s) left no receipt (shards: ${r.shardsResult}). Why: an unrun iteration is not a pass. Next: read the shard logs and re-run. Docs: ${docs}`);
   }
   if (plan.unrun.length) {
-    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
-    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a third shard group (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
+    lines.push('### Race hunt over budget', '', `These files did not fit ${RACE_FLOOR_MAX_SHARDS} shards × ${RACE_SHARD_BUDGET_MS / 60_000} minutes at ${RACE_MIN_ITERATIONS} iterations and did not run:`, ...plan.unrun.map(f => `- \`${f}\``), '', `Next: speed up the slowest listed files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`, '');
+    errors.push(`race hunt over budget: ${plan.unrun.length} file(s) did not run (${plan.unrun.slice(0, 5).join(', ')}${plan.unrun.length > 5 ? ', …' : ''}). Why: files are never dropped silently. Next: speed up the slowest files or add a shard group of 12 (RACE_FLOOR_MAX_SHARDS). Docs: ${docs}`);
   }
   if (plan.notStressed.length) { lines.push('### Not stressed', ''); for (const n of plan.notStressed) lines.push(`- \`${n.file}\`: ${n.reason}`); lines.push(''); }
   const runtimeSkips = r.manifests.flatMap(m => m.files.filter(f => f.status === 'not-stressed'));
@@ -435,7 +444,7 @@ async function main(argv: string[]): Promise<number> {
     if (mode === 'gate') {
       const result = planGate(ROOT, { event: env.EVENT ?? '', baseSha: env.BASE_SHA, headSha: env.HEAD_SHA, stressFiles: env.STRESS_FILES, stressBase: env.STRESS_BASE, stressHead: env.STRESS_HEAD });
       if ('error' in result) {
-        console.error(`::error::stress gate: the changed-file list could not be computed: ${result.error}. Why: the gate stresses every test file the diff touches, so a guessed list could skip one. Docs: ${STRESS_DOCS}`);
+        console.error(`::error::stress gate: the plan could not be computed: ${result.error}. Why: ${result.why ?? 'the gate stresses every test file the diff touches, so a guessed list could skip one'}. Docs: ${STRESS_DOCS}`);
         return 1;
       }
       plan = result;

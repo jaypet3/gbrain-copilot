@@ -134,7 +134,116 @@ queued commit against `master`.
   actually merged (`gh pr view <n> --json state,mergedAt`) before tagging,
   announcing or starting dependent work.
 
+## Releases per batch
+
+PRs no longer pick a version. A PR adds a changelog fragment and lands;
+a release PR, opened a few times a day, gives every fragment that reached
+master since the last release one version and writes all the stamps at once.
+`.gstack/ship-policy.json` turns this on (`changelog_fragments`,
+`merge: "direct"`), and gstack's /ship, receipt and land commands follow it.
+
+**How a PR lands.** Every PR, release PRs included, lands on master as one
+squashed commit whose subject is the PR title followed by `(#<number>)`, so
+`git log --oneline master` reads as a list of changes, with no
+"Merge pull request" lines and none of a branch's own housekeeping commits.
+The maintainer's merge step makes that commit; its body is the PR's
+summary lines, and everyone else who wrote commits on the branch is
+credited with a `Co-authored-by:` trailer. Only the landing squashes. A
+branch brings master in with a merge commit and is never rebased or
+force-pushed; `history: "merge-only"` in `.gstack/ship-policy.json` makes
+/ship refuse a plan that would. Write the PR title as the one line a
+reader of the log should see.
+
+**What a PR carries.**
+
+- `changelog.d/<branch-slug>.md`: the PR's CHANGELOG entry with no version
+  heading (bold one-line summary, then the itemized sections; voice rules
+  below). /ship writes it. Front matter may say
+  `important: security|regression|data-loss`, where regression means one in
+  a release that is on stable ("Daily stable check"); releases are PATCH
+  only, so `scripts/build-behavior-changes.ts` (in `check:regen-all`) refuses
+  a `bump:` line other than `patch` and any other `important:` class. Format:
+  [changelog.d/README.md](../changelog.d/README.md).
+- One `behavior-changes.d/<id>.md` file per new upgrade-notice row, named
+  in the fragment as `<!-- behavior-change: <id> -->`
+  ([behavior-changes.d/README.md](../behavior-changes.d/README.md)).
+- A `deprecations.d/<id>.md` record before removing or renaming anything
+  stable promises to keep
+  ([deprecations.d/README.md](../deprecations.d/README.md)).
+- Its own schema migrations, numbered master's latest + 1 when written.
+- Nothing else that carries a version: no edit to VERSION, the package.json
+  version, the plugin manifests, the BOOTSTRAP stamp, the plugin or template
+  trees, a released CHANGELOG section or a released `since:` row. The PR
+  title is plain words with no version in front.
+
+**The release PR.** The merge lane runs `gstack-release-stamp open`. On a
+fresh worktree of `origin/master` it sets VERSION to master's PATCH + 1,
+runs `bun scripts/release-restamp.ts --stamp-only <version>` (every required row
+of the CLAUDE.md "Version locations" table plus the plugin, variant and
+template stamp lines; no fetch, no merge, no commit) and
+`bun scripts/build-behavior-changes.ts`, which dates each pending
+`behavior-changes.d` marker with the new version, in the order the fold
+writes them, then folds every `changelog.d` fragment under one
+`## [<version>] - <date>` heading and deletes the fragments. It
+pushes `release/<version>` and opens the PR. The lane lands it with
+`gstack-ship-queue land --pr <n> --pin <head>`, which accepts only a head
+that is exactly the release stamp of master's tip. The release PR runs the
+cheap tier; release.yml's ci-gate waits for the full Test and E2E push runs
+on the release commit before anything publishes.
+
+**When releases happen.** At 00:00, 06:00, 12:00 and 18:00 UTC the merge
+lane opens a release when master holds at least one fragment and the last
+release is 4 hours old or more. It also opens one right after landing a PR
+whose fragment says `important:`, so an important fix is in a published
+release within about an hour and can go to the stable channel (see "Daily
+stable check").
+
+**What refuses a bad release.** gstack's land refuses a release head that
+changes anything but stamps, the CHANGELOG fold and `release_outputs` (here
+`src/core/behavior-changes.generated.ts`, which it regenerates and compares
+byte for byte). release.yml runs `bun scripts/check-behavior-since.ts --stamped`,
+which refuses a release commit that still holds a `changelog.d` fragment,
+a literal `since: 'TBD'` row or a stale behavior-change table, and fails
+closed when `.gstack/ship-policy.json` is missing or unparsable. A cancelled
+or skipped Test or E2E push run fails the gate with the `gh run rerun <id>`
+to run; the gate no longer follows to a later commit with the same VERSION,
+because between releases every master commit shares one, and a
+`workflow_dispatch` refuses unless master HEAD is the release commit.
+
+**Migration collisions.** Two open PRs can take the same migration number.
+GitHub then reports the second one conflicting (both edit the generated
+registry), and `check:schema-migration-order` fails on the merged tree.
+`bun run migrations:renumber` renumbers the branch's own migrations after
+master's latest (file name, export name and `version:` literal; the rest
+must be token-identical) and regenerates the registry, as step 5 of
+[Release restamp](#release-restamp) describes. That makes a new head, which
+needs a new full CI run. Migration numbers stay sequential for the reason
+given there.
+
+**Converting an open stamped PR.** A PR written before this switch still
+carries a version. `bun run release:unstamp` merges `origin/master`, puts
+every stamp back to master's version, moves the branch's CHANGELOG entry to
+`changelog.d/<branch-slug>.md` and its appended plain-text
+`BEHAVIOR_CHANGES` rows to `behavior-changes.d/` (with their markers),
+puts the notice file and its size-table row back to master's, and commits
+once. The moved rows have no `kind:` yet: add one to each before pushing
+(`bun run check:public-surface` refuses a new row without it). It refuses, with the fix, a branch with no entry of its own, one that
+edits a released CHANGELOG section, one that carries other PRs' entries (land
+or convert those first), and notice rows it can't move (rows without an id,
+rows whose text is a function, edits other than appending). Plain
+`release:restamp` refuses once master's policy says `merge: "direct"`.
+
+**Why notice rows are files.** Every PR used to append its row to the end of
+one array in `src/core/behavior-change-notice.ts`, which also raised that
+file's line in `scripts/module-size-limits.tsv`; those two lines were the
+second-largest source of master conflicts after the stamps. Rows in their
+own files, which the release never edits or deletes, touch neither line.
+
 ## CHANGELOG + VERSION are branch-scoped
+
+Under [releases per batch](#releases-per-batch) a PR writes only its
+`changelog.d` fragment; the voice rules below apply to that text, and the
+version and placement rules apply to the release PR.
 
 **VERSION and CHANGELOG describe what THIS branch adds vs master, not how we got
 here.** Every feature branch that ships gets its own version bump and CHANGELOG
@@ -181,6 +290,11 @@ If any answer is no, fix it before continuing.
 - Credit to external contributors when a community PR was incorporated.
 
 ## Release restamp
+
+Under [releases per batch](#releases-per-batch) PRs do not restamp: the
+release PR stamps, and `release:restamp` refuses. Its renumbering runs on its
+own as `bun run migrations:renumber`, and `bun run release:unstamp` converts a
+PR stamped the old way. The steps below describe the shared machinery.
 
 `bun run release:restamp` makes a branch next-to-merge in one command. Run it
 when your PR is next in the merge line, not earlier: the merge coordinator
@@ -244,7 +358,7 @@ reconciliation).
 
 **Why stamps are not derived at build time.** Several readers take the
 version from committed files with no build step: `bun install -g
-github:garrytan/gbrain` installs from source, `gbrain bootstrap status`
+github:jaypetez/gbrain-copilot` installs from source, `gbrain bootstrap status`
 compares the BOOTSTRAP runbook stamp with the installed binary, the plugin
 manifests and generated trees are published as committed, and `release.yml`
 fires on a VERSION change. A build-time value would leave those copies
@@ -533,9 +647,12 @@ If any SHA differs from what's in the workflow files, update the pin and version
 `VERSION`, plus `workflow_dispatch` for a manual first run or repair). No
 manual tag push is part of the ship flow — the workflow reads `VERSION` (the
 single source of truth), mints tag `v<VERSION>` at the pushed commit, titles
-the release the same, uses that version's `CHANGELOG.md` entry as the notes
-(`scripts/changelog-entry.sh`; falls back to a CHANGELOG link if the entry is
-missing), and attaches the compiled binaries.
+the release the same, uses that version's `CHANGELOG.md` entry as the notes,
+opened by one line per folded changelog fragment with the pull request that
+added it (`scripts/changelog-entry.sh --pr-list`; falls back to a CHANGELOG
+link if the entry is missing), and attaches the compiled binaries. Every one is published as a
+pre-release; only the stable release is GitHub's "Latest" ([Which release GitHub
+calls Latest](#which-release-github-calls-latest)).
 
 The executable build job pins Bun 1.4.4, the first release with the Brotli fix
 for CVE-2026-111497 (#7373): a standalone binary embeds the Bun it was built
@@ -545,22 +662,50 @@ already-published bad binaries; an affected release needs its own explicitly
 approved recovery and asset verification. The template and plugin publishing
 jobs pin the same Bun version.
 
+The executable build compiles with `--bytecode --format=esm` (the same flags
+sit in `bun run build` and `build:all`), so a binary starts from a stored
+parse of its bundle instead of parsing it on every command. Plain `--bytecode`
+builds CommonJS, which cannot hold top-level await, so `--format=esm` stays
+with it. `bun scripts/check-bytecode-parity.ts`, a step in the Test workflow's
+verify job, builds the release compile line for the host with and without the
+two flags and requires the same stdout, stderr and exit code from a fixed set
+of commands on a temporary PGLite brain; only clock, ids and timings are
+masked. Installs through `bun install -g` run the source and are unaffected.
+
 ### Release CI gate
 
 The `ci-gate` job (`scripts/release-gate.ts`) holds build, publication and the
 `latest-stable` move until the push-to-main Test run succeeds on the release
 commit. E2E is dispatch-only in this fork.
 
-- **Failed run:** nothing is published and the job identifies the failing run.
-  After main is green again, publish the current VERSION
-  with `gh workflow run release.yml --ref main`.
-- **Run cancelled by a newer push:** the gate follows the next main commit.
-  If it contains the release commit and carries the same VERSION, that commit
-  is gated and published. If VERSION moved on, this version is skipped and the
-  newer VERSION's release run publishes.
+- **Failed run:** nothing is published and the job names the failed Test run.
+  When the failure is outside the release commit (a flake),
+  re-run the failed run, then re-run the Release run (`gh run rerun <release
+  run id>`), which gates the same commit; otherwise land the repair and open
+  the next release.
+- **Cancelled or skipped run:** nothing is published and the job fails with
+  `gh run rerun <id>`. Main push runs are keyed by commit, so a newer push
+  no longer cancels them; and between releases many commits share one
+  VERSION, so the gate never follows to a later commit.
 - **Backfill:** `gh workflow run release.yml --ref main` gates and publishes
-  main HEAD's VERSION. Other refs are refused.
-- The gate waits up to 110 minutes, then fails with the backfill command.
+  main HEAD's VERSION only while HEAD is the release commit (the
+  first-parent commit that last changed VERSION): between releases a later
+  commit carries the same VERSION with unreleased changes, so the gate then
+  refuses and names the re-run of the release commit's push Release run.
+  Other refs are refused.
+- **Release dry run (Rust engine addon and gbrain binaries):**
+  `gh workflow run release.yml --ref <branch> -f addon_dry_run=true`
+  builds both addons from that branch, writes the manifest and installs the
+  packaged addon on each platform with the real installer. It also runs the
+  `build` job from that branch: the darwin-arm64 and linux-x64 gbrain binaries
+  are compiled and pass every smoke step, then each runs from an empty
+  directory with a fresh home, as a downloaded install does (`--version`,
+  `init --pglite --no-embedding`, `doctor --json`). It publishes nothing:
+  ci-gate and every publishing job are skipped, no attestation is made, and it
+  runs in its own concurrency group. Without the input the dispatch is the
+  backfill above.
+- The gate waits up to 110 minutes, then fails naming the re-run of the
+  Release run.
 - **Reused push run:** a push run that reused a passed full-suite run of its
   exact tree ([master-push reuse](ci-event-parity.md#master-push-reuse))
   publishes only with a readable `reuse.json` naming the same workflow, the
@@ -572,8 +717,8 @@ commit. E2E is dispatch-only in this fork.
 
 The **final step of the release job** force-advances the `latest-stable` tag to
 the gated release commit (`git push origin "+${RELEASE_SHA}:refs/tags/latest-stable"`).
-The fork's alpha update check and install surfaces follow `main`, not this
-tag. `INSTALL_REF` in `src/core/install-ref.ts` is `main` until the fork
+Source installs and their alpha update checks follow `main`. Binary alpha
+upgrades follow `latest-stable`. `INSTALL_REF` in `src/core/install-ref.ts` is `main` until the fork
 publishes and adopts its own stable evidence. `scripts/check-bootstrap-tag.sh`
 and `bun run check:install-ref` keep the entry docs pinned to `INSTALL_REF`.
 
@@ -585,6 +730,49 @@ release already exists with all assets):
 ```bash
 git push origin "+refs/tags/v<VERSION>^{commit}:refs/tags/latest-stable"
 ```
+
+### Which release GitHub calls Latest
+
+release.yml publishes every batch release with `prerelease: true` and
+`make_latest: false`, so the Releases page and its Latest badge point at the
+release installs follow. Each promotion (`scripts/promote-stable.ts`, from the
+promote dispatch or the daily check) ends by marking the promoted release
+Latest and clearing its pre-release flag. A forward promotion also replaces its
+notes with a short summary of the behaviour changes since the previous stable
+(`upgradeSummary()` in `src/core/upgrade-summary.ts`, the same summary
+`gbrain post-upgrade` prints, left out when it alone would not fit), then every
+CHANGELOG entry since it, newest first; the oldest entries drop with a link to the full CHANGELOG once the notes would pass
+GitHub's 125,000-character limit. A rollback keeps the notes.
+
+A forward promotion never moves Latest to an older release than the one it
+marks now, because binaries released before this rule download
+`releases/latest` as their update. So during the changeover Latest stays on
+the newest release published before the rule, until stable passes it; that
+promotion sets Latest, and from then on Latest is stable. `backfill` should
+not be needed. A hand re-run of release.yml that would republish the current
+stable release as a pre-release refuses; upload missing assets with
+`gh release upload` instead.
+
+Stable upgrades follow the fork's `stable` tag and its record. Alpha binary
+self-update reads `VERSION` at `latest-stable` and fetches that exact release;
+it uses the fork's GitHub Latest only if the tag does not exist yet, for
+compatibility with older fork releases. The upgrade matrix counts pre-releases
+as releases, and the macOS signature check resolves its tag from `latest-stable`. Anyone who
+downloads from `releases/latest` by hand now gets the stable release, about a
+day behind the newest. People who watch the repository for releases are still
+notified of pre-releases: GitHub has no setting to skip them.
+
+`scripts/release-channel.ts` handles GitHub release state outside a promotion;
+each command prints its plan and writes nothing without `--apply`:
+
+- `backfill`: every published release newer than the current stable becomes a
+  pre-release and the stable release becomes Latest with rolled-up notes. It is
+  also the repair when a promotion moved `stable` but could not mark it Latest
+  (the refusal names it).
+- `undo`: every pre-release goes back to a normal release and the newest release
+  becomes Latest, as before this rule. Revert the workflow change with it.
+- `preview-promotion [--version <v>]`: the release a promotion would make
+  Latest and the notes it would write.
 
 ### Stable channel promotion
 
@@ -604,22 +792,50 @@ gh workflow run promote-stable.yml -f version=<VERSION> \
 - **Refs.** `refs/tags/stable` is an annotated tag on the promoted release
   commit, moved only by this workflow. Clients peel it (`refs/tags/stable^{}`)
   and take the `v<VERSION>` tag on that commit. The same push commits the
-  evidence record `stable.json` (the tag fields plus `known_bad`) to the
+  evidence record `stable.json` (the tag fields plus `known_bad` and
+  `not_promotable`) to the
   `stable-record` branch; clients read only that file and refuse a record
   without its evidence (`stable_invalid`, `src/core/stable-channel.ts`).
   `refs/tags/stable-v<VERSION>` is an immutable annotated record created on a
   version's first promotion and never moved or deleted. Both carry the same
   message: a title line (`gbrain`, then `stable channel: v<VERSION>`), then one
   `key: value` line each for `version`, `commit`, `tree`, `soak_run`,
-  `scoreboard`, `promoted_by`, `promoted_at` (UTC), `previous`
+  `scoreboard`, `matrix_run` (only when the promotion named one; `stable.json`
+  always has the key, `null` without one), `install_canary` (the install
+  canary's status description, or `waived: <reason>`; absent on a rollback,
+  `null` in `stable.json`), `promoted_by`, `promoted_at` (UTC), `previous`
   (`none` on the first promotion), `rollback` and `reason` (`-` when
   empty).
 - **Inputs.** `version` (an existing `v<VERSION>` release tag),
   `soak_run_url` (the soak's Actions run URL, optionally
-  `/attempts/<n>`), `scoreboard_url` (optional, defaults to the run URL),
+  `/attempts/<n>`), `matrix_run_url` (optional for a maintainer: a green
+  upgrade matrix run on this release, see below), `scoreboard_url` (optional,
+  defaults to the run URL),
   `rollback` (default false), `reason` (required with rollback) and
   `withdraw` (versions added to the carried-forward `known_bad` list;
-  clients on one are offered the current stable, even when older).
+  clients on one are offered the current stable, even when older), and
+  `not_promotable` with `not_promotable_reason` and `not_promotable_fixed_in`,
+  and `not_promotable_remove` (see below), and `canary_waiver` (optional:
+  why to promote a release the install canary failed or has not tested yet).
+- **Not promotable.** A release can soak clean and still be bad, when the
+  evidence comes from outside the soak (a regression found on a large brain,
+  say). Record it so the daily check never soaks or promotes it: dispatch this
+  workflow for the current stable version and its own soak run (the re-record
+  path: no tag moves), with `not_promotable` set to the bad versions,
+  `not_promotable_reason` saying why and `not_promotable_fixed_in` naming the
+  newer release that fixes them. The list is carried forward on every later
+  record, and `promote()` refuses a release on it. Clients never read it, so
+  unlike `withdraw` it offers nobody a different release. To take a release
+  off the list (one listed by mistake), pass it in `not_promotable_remove` the
+  same way. A reason is at most 500 characters (link the evidence), and a
+  record larger than clients accept (64 KiB) is refused before anything is
+  pushed. Use `withdraw` only for a release that was stable, so its installs
+  move off it:
+
+  ```bash
+  gh workflow run promote-stable.yml -f version=<current stable> -f soak_run_url=<its soak run> \
+    -f not_promotable=<v1>,<v2> -f not_promotable_reason='<why>' -f not_promotable_fixed_in=<fix release>
+  ```
 - **Who.** Only an actor with the admin or maintain role; anyone else is
   refused. The one exception is the scheduled daily check below.
 - **Soak run.** The run must belong to this repository, be completed with
@@ -628,6 +844,36 @@ gh workflow run promote-stable.yml -f version=<VERSION> \
   variables → Actions → Variables; a bare file name like `soak.yml` or the
   full `.github/workflows/soak.yml` path). With the variable unset, every
   promotion is refused.
+- **Upgrade matrix run.** When `matrix_run_url` is given, it must be a
+  completed run of `.github/workflows/upgrade-matrix.yml` from master's harness
+  (a schedule or dispatch run, not a pull request's), with the full from-version
+  set and no fault injection, whose `upgrade-matrix-receipt` artifact names this
+  release's tag, commit and tree and was written by that run's own commit, and
+  it must be green; a red or foreign run is refused
+  (`scripts/stable-matrix.ts` `judgeMatrixRun`). A maintainer may promote
+  without one, for example past an upgrade break the matrix found: the record
+  then says `matrix_run: null` and names the maintainer as `promoted_by`. A
+  scheduled promotion always names one.
+- **Install canary.** The install canary installs each release tag into every
+  supported agent harness and reports by posting a commit status with context
+  `gbrain/install-canary` on the tag's commit: `success` when the release is
+  promotable, `failure` when a failure blocks stable, `pending` when its job
+  starts. The description starts with the tag, as `v<VERSION> run <run id>: pass`
+  or `v<VERSION> run <run id>: fail <harness,...>`, and the newest status wins
+  (`scripts/stable-canary.ts` `judgeCanary`). Only statuses posted by an account
+  on the `STABLE_CANARY_POSTERS` repository variable count (comma-separated
+  GitHub logins, `capy-ai[bot]`, the account the canary posts as, when
+  unset), so the list can change with no
+  workflow edit; a status from anyone else, or naming another tag, is ignored.
+  A release with no counted status, or whose newest one is `pending` (a job
+  that died leaves one behind), is not tested yet. A forward promotion of a
+  release the canary failed or has not tested yet is refused unless a
+  maintainer passes `canary_waiver`, which the record keeps as
+  `install_canary: waived: <reason>`; a scheduled promotion never takes a
+  waiver. A real rollback (to an older release, or back to one that was stable
+  before) is not checked; `rollback=true` on a newer release that was never
+  stable is. Every page of the commit's statuses is read, and if they cannot be
+  read the run refuses, so re-run it. Both workflows need `statuses: read`.
 - **Published release.** The tag's `VERSION` file must say the version, and
   its GitHub release must exist and not be a draft, so binary clients can
   fetch the stable release.
@@ -684,17 +930,31 @@ and keeps stable between one day and one week behind what matters:
 - **Reason first.** It acts only when a merged PR labelled `stable:important` is in a
   published release but not in stable, or stable is more than 7 days old and
   a newer release exists (the weekly floor). Otherwise it does nothing. The
-  merge lane sets the label at merge on a security, regression or data-loss
-  fix, or a fix for something that blocks a crew or a user (on a train PR,
-  the train carries it); a label added after the merge counts too.
+  merge lane sets the label at merge on a security fix, a data-loss fix or a
+  fix for a regression in a release that is on stable (on a train PR, the
+  train carries it); a label added after the merge counts too. Anything else,
+  a regression only alpha has or a fix that unblocks one setup included, rides
+  the weekly floor unless a maintainer promotes by hand. The rule: an
+  important fix reaches stable within a day once it passes the full gate and
+  soak; everything else rides a weekly cut; stable never sits more than seven
+  days behind gated changes on master. It finds those PRs with GitHub's
+  search, so the workflow's token needs `pull-requests: read`; each run logs
+  how many labelled PRs the search returned, and if the search sees no merged
+  PR at all the check stops red and names that permission.
 - **Soak first.** The candidate is the newest release newer than stable whose
   commit is on master and whose exact tree passed a successful
   `STABLE_SOAK_WORKFLOW` run with the integrity gates (`privacy_leaks`,
   `read_errors`, `version_skew`, `residents_alive`, `session_refusals`)
-  passing in every cell; the latency gates stay record-only. The soak must be
+  passing in every cell and the [search speed gate](#search-speed-gate)
+  passing in the 2 ms cell; the other latency gates stay record-only. The soak must be
   the full default one: both the 65 ms and 2 ms cells, at least 2 hours each,
   on the requested 600,000-page fixture, with privacy probes run and none
   erroring, so a smaller smoke dispatch never qualifies. On the important-only path the candidate must contain the fix.
+  A release that was stable before (its `stable-v<version>` record tag exists,
+  so it was promoted and rolled back) or that `stable.json` lists in `known_bad`
+  or `not_promotable` is skipped, logged, and never promoted or soaked by the
+  schedule, on the important path and the weekly floor alike; a maintainer
+  re-promotes it by hand if it should return.
   It is promoted through the same `promote()` as a manual promotion, so every
   check above still applies and the record's `promoted_by` is
   `schedule (.github/workflows/stable-daily.yml)` with the reason in `reason`.
@@ -702,6 +962,39 @@ and keeps stable between one day and one week behind what matters:
   (never while another soak runs, and never after a soak on any newer release
   failed to qualify: then a maintainer decides, and the check warns once stable
   is past the weekly floor), and a later run promotes it.
+- **Upgrade matrix next.** The soaked candidate also needs a green
+  [upgrade matrix](ci-upgrade-matrix.md) run on its exact tag and tree: a
+  schedule or dispatch run of master's harness with the full from-version set
+  (which includes every stable release in the window), checked as under
+  "Upgrade matrix run" above and again by `promote()`, and recorded as
+  `matrix_run`. With no run yet it dispatches one on the candidate's tag
+  (`upgrade-matrix.yml` on master, `candidate=v<version>`), unless a matrix run
+  is active, and a later run promotes; when it dispatches a soak on the
+  newest release it dispatches the matrix on that release too. A red or
+  foreign run holds stable with a warning and is never re-dispatched by the
+  schedule: a maintainer fixes the break or promotes by hand.
+- **Install canary last.** The candidate also needs the install canary's pass
+  on its release commit, checked as under "Install canary" above and again by
+  `promote()`, and recorded as `install_canary`. A release the canary failed is
+  skipped right after its soak, before its upgrade matrix is dispatched or
+  judged, and logged, and an older qualifying release is promoted instead. When the
+  newest release has no soak yet, the soak is dispatched on it as usual. When it
+  has one and no release qualifies, a candidate the canary has not tested yet
+  makes the run wait (`waiting`, naming the version: "v<VERSION> is not tested
+  yet") with nothing dispatched or pushed, and a later run promotes once the
+  canary passes it; past the weekly floor that wait also raises a warning, so a
+  stopped canary is noticed. A candidate only the canary failed holds stable with
+  a warning until a maintainer fixes it or promotes by hand with `canary_waiver`.
+- **Upgrade breaks hold.** While the matrix's own break issue is open (the
+  one the nightly run opens with the `<!-- gbrain-upgrade-matrix:nightly -->`
+  marker; another issue with the `upgrade-break` label holds nothing), the
+  check holds stable, the weekly floor included, and dispatches nothing. The
+  one way past it on the schedule is a released `stable:important` fix whose
+  `changelog.d` fragment says `important: security` or `important: data-loss`,
+  on a candidate whose matrix run fails on no from-version the issue names
+  (its `red-from` line) and on nothing else; the record's `reason` names the
+  excused from-versions. Everything else waits for the nightly run to close
+  the issue, or for a maintainer's promotion.
 - **Who.** A schedule event runs only the workflow file as merged on the
   default branch, so a scheduled run promotes by rule without a maintainer. A
   manual dispatch defaults to `dry_run` (report only); `dry_run=false` needs an
@@ -728,6 +1021,64 @@ and keeps stable between one day and one week behind what matters:
   downgrade on their own. The daily check stays paused until the next manual
   promotion.
 
+<a id="search-speed-gate"></a>
+### Search speed gate
+
+Every release gets the production soak on its tag: `release.yml`'s `soak` job
+dispatches `production-soak.yml` right after it publishes. After each cell's
+soak, `scripts/bench/production-soak/search-gate.ts` measures warm search on
+that cell's 600,000-page brain the way a remote MCP caller sees it:
+
+- **State.** It first parks 9,400 upgrade rows on image pages: queued
+  `protocol_activation` rebuilds that only an operator clears, which a brain
+  upgraded across migration v153 keeps and a fresh soak load never has. The
+  warm-search regression of v0.60.723.0 to v0.60.759.0 cost about 2 s per
+  search only in that state, so the soak's own search numbers never moved.
+- **Measure.** With Postgres JIT on (the stock default) and then off, a fresh
+  `gbrain serve` runs 5 warm-up and 60 timed searches from a fixed query list
+  (mock embedding 200 ms and rerank 300 ms, like real providers).
+- **Judge.** Each arm fails when p50 reaches 2 s or p95 reaches 3 s, when a search fails, or
+  when p50 (p95) is both 1.5 times and 250 ms (400 ms) above the last release
+  whose soak passed this gate with the same settings, read from that run's
+  artifact. A failing arm is measured once more on a fresh server and keeps
+  the better reading whole, so one noisy reading cannot fail a release. When
+  an earlier release's result cannot be read (GitHub down or rate-limited, a
+  corrupt artifact) or the soak did not run the 600,000-page fixture, the arm
+  fails with the cause named instead of silently skipping the regression
+  check; the first release after this gate shipped, which has no earlier
+  result at all, is checked on the fixed bars alone. The p95 bar
+  is 3 s, not 2 s, because on good builds the slowest searches (four-word
+  queries, whose title arm takes about 1.3 s) already sit near 2 s.
+
+The 2 ms cell blocks: a failure turns the soak run red with a message naming
+the arm, the numbers, the slowest timed part and the last release's numbers,
+and the [daily stable check](#daily-stable-check) never promotes that release.
+The 65 ms cell records the same numbers without failing. `search-gate.md` in
+the cell's artifact and the run summary hold the table; `search-gate.json`
+holds every reading.
+
+**The regression check could not run** (the message says why): re-dispatch
+the soak on the same tag once GitHub recovers, or, to release on the fixed bars
+alone, re-dispatch it with `search_gate_override` set to the reason, as below.
+
+**A failure you believe is noise** (the second reading failed too, so rare):
+look at `search-gate-calls.jsonl` first. Then either re-dispatch the soak on
+the same tag (`gh workflow run production-soak.yml --ref v<VERSION>`) and let a
+clean run qualify the release, or, when the slowdown is known and accepted,
+re-dispatch it with a reason: `gh workflow run production-soak.yml --ref
+v<VERSION> -f search_gate_override="<issue link and why>"`. An overridden run
+still measures and reports; the gate passes with the reason and the actor
+recorded in `search-gate.json` and the scoreboard, and the run summary warns.
+An overridden run never serves as the next release's baseline. To compare two
+builds on one loaded brain, run the script again with `--repo <other
+checkout>`.
+
+Cost: each release now gets its own soak, about 9.5 hours of Ubicloud
+standard-16 time (about $6 at $0.010 a minute), so the daily cost is $6 times
+the releases cut that day, and soaks on consecutive tags run at the same time.
+Before this, a soak was dispatched by hand on nearly every release. The gate
+itself adds about 10 to 15 minutes per cell, about $0.30.
+
 ### The `publish-template` job
 
 After the release job, a `publish-template` job force-pushes the rendered
@@ -749,21 +1100,27 @@ the template repository ONLY — no other repositories, no other permissions.
 Configure it as a repo secret; when absent, template publishing is disabled
 and the job skips cleanly.
 
-Why every bump, not selective: `gbrain check-update` resolves the latest
-version from `VERSION` on master, while binary self-update
-(`src/core/binary-self-update.ts`) downloads assets from `releases/latest`.
-Any release that lags `VERSION` tells binary installs an upgrade exists that
-self-update cannot apply. `releases/latest` must track `VERSION`.
+Why every bump, not selective: the alpha update check reads `VERSION` at
+`latest-stable`, and binary self-update downloads that exact release
+(`src/core/binary-self-update.ts`). Any version without a release tells binary
+installs an upgrade exists that self-update cannot apply.
 
 Invariants:
 
 - **Asset names are a contract.** The build matrix's `artifact:` names must
   equal what `expectedAssetName()` in `src/core/binary-self-update.ts`
-  returns (`gbrain-darwin-arm64`, `gbrain-linux-x64` today). Adding a
-  platform means updating BOTH plus the version job's completeness check;
-  `test/release-workflow.test.ts` pins all of it.
+  returns (`gbrain-darwin-arm64`, `gbrain-linux-x64` today). Each binary
+  also ships as `<name>.tar.xz` (one entry, `gbrain`, byte-identical to the
+  raw file) with its own build attestation; `scripts/install.sh` and binary
+  self-update download the archive first and fall back to the raw file.
+  Adding a platform means updating BOTH plus the version job's completeness
+  check (which lists the archives too); `test/release-workflow.test.ts` pins
+  all of it.
 - **Idempotent + self-repairing.** The version job skips when a release for
-  `v<VERSION>` already exists with all expected assets; a partial release
+  `v<VERSION>` already exists with all expected assets (a subset check: an
+  extra asset, such as `gbrain-eval-gates.pin.json`, which
+  `.github/workflows/eval-gates-pin.yml` attaches after the release, does not
+  make it incomplete); a partial release
   (tag but no release, or missing assets) is completed on re-run. Racing
   master pushes queue via the `release` concurrency group — a skipped
   intermediate version is fine, latest is what matters.
@@ -793,7 +1150,18 @@ to see what's actually in the PR before writing the body.
 
 ## Community PR wave process
 
-Never merge external PRs directly into master. Instead, use the "fix wave" workflow:
+Fix waves built from outside PR lists ended on 2026-11-01. Each outside PR is
+now triaged when it arrives, under the rules contributors see in
+[CONTRIBUTING.md](../CONTRIBUTING.md#how-an-outside-pull-request-is-handled):
+documentation people read may be merged as it is after a text read of every
+link, command and install step; a small, plainly correct fix in an open area
+(about 40 lines or fewer, not counting tests) gets the `small-fix` label and
+goes into the daily small-fix batch with credit, with a target of landing
+within 48 hours of the label; anything else is read as a report and rebuilt only when it has
+proof and matters. Outside code is never checked out, run or merged. A rebuild
+PR lists the outside PR on a `Supersedes #N` line so the
+[closeout](#fix-wave-closeout) closes it with a link. The steps below are the
+older batch procedure; steps 4 to 7 still apply to any rebuild PR.
 
 1. **Categorize** — group PRs by theme (bug fixes, features, infra, docs)
 2. **Deduplicate** — if two PRs fix the same thing, pick the one that changes fewer
@@ -803,10 +1171,11 @@ Never merge external PRs directly into master. Instead, use the "fix wave" workf
    read the diff, understand the fix, and write it yourself if needed.
 4. **Test the wave** — verify with `bun test && bun run test:e2e` (full E2E lifecycle).
    Every fix in the wave must have test coverage. Run
-   `bun run audit:contributors <base>..<collector-head> --prs <manifest>` to re-prove,
-   per merged change and per open PR (trial-merged), that its tests fail with its product
-   hunks reversed; the tool pins the PR heads into `prs.pinned.json` so a rerun tests the
-   same code, and its Markdown table keeps mechanical results apart from your verdicts
+   `bun run audit:contributors <base>..<collector-head>` over the collector branch's
+   own, already-read commits to re-prove, per merged change, that its tests fail with its
+   product hunks reversed. Never pass `--prs` with open outside PR heads: it trial-merges
+   those heads and runs their tests, and outside code is never run. Its Markdown table
+   keeps mechanical results apart from your verdicts
    (see [Contributor audit](TESTING.md#contributor-audit)). Paste the table into the wave
    PR body.
 5. **Security review** — run `bun run wave-security-scan <base>..<collector-head>` over the
@@ -841,9 +1210,11 @@ master unless its head repository is `garrytan/gbrain` or the `maintainer-overri
 label counts. Only maintainers can push to `garrytan/gbrain`, so GBRA thread PRs
 (`capy/*`) and `garrytan/*` branches pass; fork PRs fail whatever their branch is
 called. When a contributor PR opens, a second job posts one comment with the same
-text as the failure: the work is welcome and the PR stays open, it lands through a
-fix wave with credit (`Contributed by @handle` plus a `Co-Authored-By:` trailer), and
-CONTRIBUTING.md "Where does my change go?" explains where changes belong.
+text as the failure: how outside PRs are handled (documentation merged as it is
+after a text read, small correct fixes rebuilt with credit, everything else read as
+a report and rebuilt with credit when taken, `Contributed by @handle` plus a
+`Co-Authored-By:` trailer), the proof a larger change needs, who the open-PR limit
+applies to, and a link to CONTRIBUTING.md "How an outside pull request is handled".
 
 The workflow uses `pull_request_target`, so the workflow and
 `scripts/fix-wave-gate.ts` always come from the default branch: a PR that edits
@@ -856,7 +1227,7 @@ repository (deleted fork) fails closed. The check re-runs on `opened`, `edited`,
 **`maintainer-override` label.** Who: a human on `MAINTAINERS` in
 `scripts/fix-wave-gate.ts` (starts as `garrytan`; changing it is a reviewed PR to
 master). When: only for a PR a maintainer has decided may land from its fork, such as
-a fix wave a maintainer opened from a fork; record the reason in a PR comment. How it
+an outside documentation change or a PR a maintainer opened from a fork; record the reason in a PR comment. How it
 is checked: the label counts only when the most recent `labeled` timeline event for it
 was made by an allowlisted `User`; bots (`capy-ai[bot]`, `github-actions[bot]`, any
 `[bot]` login) never qualify, and removing the label fails the PR again. Audit: the run
@@ -941,8 +1312,10 @@ bun run publish:clawhub      # clawhub package publish . --family bundle-plugin
 ```
 
 `build:all` compiles only those two targets; the full binary matrix ships
-through the GitHub release job above. ClawHub users upgrade with
-`clawhub update gbrain`, which `gbrain upgrade` runs for ClawHub installs.
+through the GitHub release job above. `gbrain upgrade` never runs
+`clawhub update gbrain` (#8464): that command updates a ClawHub *skill* named
+gbrain from any publisher, and we publish none, so it would install someone
+else's package.
 
 ## Plugin dist tree (codex/claude lanes)
 

@@ -75,10 +75,17 @@ import { join } from 'node:path';
 //     a preview-approved `gbrain repair generations --mode restore` of a
 //     consolidation chain or a fence generation; local CLI, and the
 //     contradiction probe never calls it.
+//   - repair/unwithdrawn-facts.ts (#8819) — `gbrain repair unwithdrawn-facts`
+//     writes back the ledger preimage (valid_until included) of a fact the
+//     first managed fence generation retired though no fence held it; local
+//     CLI, explicit-only, preview-bound, and the contradiction probe never
+//     calls it.
 const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/cycle/extract-facts.ts',
   'src/core/cycle/phases/consolidate.ts',
   'src/core/engine-sql/facts.ts', // #7214: insertFact's supersede closes the retired interval at the replacement's valid_from
+  'src/core/engine-sql/facts-purge.ts', // the withdrawal expiry statement (expireFactsByWithdrawal), the same explicit user retraction as facts/withdrawal.ts
+  'src/core/engine-sql/facts-trust.ts', // the decide supersede and its undo and the forget expiries, the same user-run writes as facts/proposal-supersede.ts and facts/forget.ts
   'src/core/facts/forget.ts',
   'src/core/facts/insert-guard-schema.ts',
   'src/core/facts/proposal-supersede.ts',
@@ -86,6 +93,7 @@ const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/facts/withdrawal-schema.ts',
   'src/core/generations/adapters/fact-rows.ts',
   'src/core/persistence/canonical-projections.ts',
+  'src/core/persistence/connector-fact-retirement.ts', // GST-3256: a connector expires only rows whose source is exactly its own provenance; no withdrawal record
   'src/core/persistence/facts-prepare.ts', // #7214: a published supersession closes the retired interval (supersededValidUntil)
   'src/core/persistence/loop-fact-retirement.ts',
   'src/core/persistence/memory-prepare.ts', // #7214: remember (replaces or cosine) closes the retired interval (supersededValidUntil)
@@ -93,6 +101,7 @@ const VALID_UNTIL_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([
   'src/core/postgres-engine.ts',
   'src/core/pglite-engine.ts',
   'src/core/repair/consolidate-ties.ts',
+  'src/core/repair/unwithdrawn-facts.ts',
 ]);
 
 function walkTs(dir: string, acc: string[] = []): string[] {

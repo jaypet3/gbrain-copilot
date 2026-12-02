@@ -82,11 +82,11 @@ The cost: +150ms p50 latency, ~$0.025–0.05/M tokens depending on the reranker.
 
 ## Source-aware ranking
 
-Hybrid search applies a source-factor CASE expression at the SQL layer (lives in `src/core/search/sql-ranking.ts`). Curated content like `originals/`, `concepts/`, `writing/` outranks bulk content like `your-openclaw/chat/`, `daily/`, `media/x/`. Hard-exclude prefixes (`test/`, `attachments/`, `.raw/`) filter at retrieval, not post-rank.
+Hybrid search applies a source-factor CASE expression at the SQL layer (lives in `src/core/search/sql-ranking.ts`). Curated content like `originals/`, `concepts/`, `writing/` outranks bulk content like `your-openclaw/chat/`, `daily/`, `media/x/`. Hard-exclude prefixes (`test/`, `attachments/`, `.raw/`, `atoms/_` — including nested `atoms/**/_*`) filter at retrieval, not post-rank.
 
 `archive/` is deliberately NOT hard-excluded: it holds high-signal historical content users expect to find, so it is demoted (`0.5x` in `DEFAULT_SOURCE_BOOSTS`), not hidden. The demote is a prior applied in the outer SQL re-rank; the cross-encoder reranker (balanced/tokenmax modes) can still PROMOTE an archive page that survives the demote into the rerank candidate window — it is not an unconditional suppression. `gbrain doctor`'s `hidden_by_search_policy` check reports how many chunked pages remain hidden by the surviving exclude prefixes.
 
-The defaults fit one vault layout, so each brain can carry its own map: `gbrain config set search.source_boosts "wiki/:1.3,daily/:1.0"` overrides or extends the defaults per prefix, and a `none` entry (`"none,wiki/:1.3"`) drops them entirely. The `GBRAIN_SOURCE_BOOST` env var (same format) wins over the brain config for one process. Hard exclusions are separate: the exclusion set is defaults ∪ `GBRAIN_SEARCH_EXCLUDE` (env, comma-separated prefixes) ∪ per-call `SearchOpts.exclude_slug_prefixes`. Temporal queries (`detail: 'high'`) bypass the boost so chat pages re-surface for time-sensitive lookups.
+The defaults fit one vault layout, so each brain can carry its own map: `gbrain config set search.source_boosts "wiki/:1.3,daily/:1.0"` overrides or extends the defaults per prefix, and a `none` entry (`"none,wiki/:1.3"`) drops them entirely. The `GBRAIN_SOURCE_BOOST` env var (same format) wins over the brain config per prefix for one process; a `none` entry there drops the defaults too and keeps the brain config's entries. Hard exclusions are separate: the exclusion set is defaults ∪ `GBRAIN_SEARCH_EXCLUDE` (env, comma-separated prefixes) ∪ per-call `SearchOpts.exclude_slug_prefixes`. Temporal queries (`detail: 'high'`) bypass the boost so chat pages re-surface for time-sensitive lookups.
 
 ## Named-thing retrieval (per-page pool + title + alias + evidence)
 
@@ -127,12 +127,26 @@ written up in [`RETRIEVAL_MAXPOOL_INCIDENT.md`](../incidents/RETRIEVAL_MAXPOOL_I
   inside `page.title` (or an exact full-title match), a floor-ratio-gated,
   bounded multiplier fires (`applyTitleBoost`, `search.title_boost` knob). A
   query that is a phrase from the title can't lose to a body chunk by luck.
+  Opt-in `search.title_qualified` (off by default) covers the reverse case: a
+  person or company title (2+ content words) mentioned inside a longer query
+  ("acme alice example") gets the same multiplier, unfloored, stamped
+  `title_mention_boost`, unless an identity boost already raised the row.
+  Evidence never reads that stamp as an exact title match.
 - **Alias hop** — free-text `aliases:` frontmatter is projected into a
   `page_aliases` table (separate from the `slug_aliases` wikilink redirect) and
   consulted at query time: a full normalized-query match injects/boosts the
   canonical page (`applyAliasHop`). The only layer that bridges true synonyms
   with zero surface overlap ("the Sun Room" → the Helios page). Backfill
-  existing pages with `gbrain reindex --aliases`.
+  existing pages with `gbrain reindex --aliases`. Opt-in
+  `search.qualified_aliases` (off by default) also matches a 3-6 word
+  sub-phrase with 3+ content words inside a query of up to 14 words: when
+  exactly one page the caller can read claims it, that page leads, stamped
+  `qualified_alias_hit`; two claimants suppress the hop. The stamp keeps the
+  row past autocut and the remote page cap but never sets evidence
+  `alias_hit`, and the rerank gate does not grade it. A common three-word
+  alias can lead a query about something else, so confirm on your own eval
+  before turning it on: `gbrain config set search.qualified_aliases true`
+  (`false` turns it back off).
 - **Evidence contract** — every result carries `evidence`
   (`alias_hit | exact_title_match | high_vector_match | keyword_exact |
   weak_semantic`) and `create_safety` (`exists | probable | unknown`). An agent
@@ -251,7 +265,8 @@ relational re-pin (relational-arm rows back above the reranked text rows, in
    reordered — src/core/search/relational-rerank-pin.ts)
        │
        ▼
-alias hop (exact alias match injects/boosts the canonical page; like the
+alias hop (exact alias match injects/boosts the canonical page; opt-in
+   qualified sub-phrase match leads one page; like the
    exact-lookup tier below it never re-sorts, so the reranked order holds)
        │
        ▼
@@ -659,7 +674,8 @@ take-holder permissions.
 **Say to your agent:** *"Check whether my search index is ready, and repair
 code metadata without spending on embeddings."* Search and query report
 `projection_readiness` for empty and nonempty results. `projection_pending`
-means visible pages lack a current revision seal; `projection_status_unknown`
+means visible pages lack a current revision seal and are not still served from
+the index they had before migration 153's rebuild; `projection_status_unknown`
 means the diagnostic could not establish readiness. Neither is a clean miss.
 `projection_by_design` means the only unsealed pages in scope are
 protected-OCR images (or pages of an archived source), which stay out of the

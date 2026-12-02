@@ -49,7 +49,7 @@ async function ownedJob(budget: number | null = null, extra: Record<string, unkn
     allowed_tools: snapshot.tools, allowed_slug_prefixes: snapshot.slugPrefixes, source_id: snapshot.sourceId,
     ...extra, __owner_client_id: 'owner', __delegation_grant: snapshot };
   const job = await new MinionQueue(engine).add('subagent', data, {}, { allowProtectedSubmit: true, delegatedClientId: 'owner' });
-  return { id: job.id, name: job.name, data, attempts_made: 0,
+  return { id: job.id, name: job.name, data, attempts_made: 0, idempotency_key: null,
     signal: new AbortController().signal, shutdownSignal: new AbortController().signal, deadlineAtMs: null,
     async updateProgress() {}, async updateTokens() {}, async log() {}, async isActive() { return true; }, async readInbox() { return []; } };
 }
@@ -360,6 +360,13 @@ describe('durable delegated provider accounting', () => {
     const effective = await effectiveDelegation(engine, legacy, ctx.id);
     expect(Number(effective.budgetUsdPerDay)).toBe(1);
     expect(effective.tools).toEqual(['get_page','put_page']);
+  });
+  it('a delegated job reads its client\'s stored takes holders list, read fresh with the grant (GST-3058)', async () => {
+    const ctx = await ownedJob();
+    const snapshot = snapshotFromJob(ctx.data)!;
+    expect((await effectiveDelegation(engine, snapshot, ctx.id)).takesHolders ?? null).toBeNull();
+    await engine.executeRaw("UPDATE oauth_clients SET takes_holders=ARRAY['brain'] WHERE client_id='owner'");
+    expect((await effectiveDelegation(engine, snapshot, ctx.id)).takesHolders).toEqual(['brain']);
   });
   it('protected ownership wins over caller-selected accounting fields', () => {
     expect(getJobClientId({ id: 1, data: { __owner_client_id: 'owner', client_id: 'spoof' } })).toBe('owner');

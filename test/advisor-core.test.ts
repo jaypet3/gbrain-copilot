@@ -2,7 +2,8 @@
  * Tests for the advisor core: ranking, collector resilience, individual
  * collectors with a stub engine, and finding-history deltas.
  */
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -68,6 +69,7 @@ describe('runAdvisor resilience', () => {
       getHealth: async () => { throw new Error('boom'); },
       getConfig: async () => { throw new Error('boom'); },
       executeRaw: async () => { throw new Error('boom'); },
+      listStuckActiveJobsByName: async () => { throw new Error('boom'); },
     };
     const report = await runAdvisor(ctx(engine));
     expect(report).toBeDefined();
@@ -77,7 +79,7 @@ describe('runAdvisor resilience', () => {
   test('an unreachable engine is reported as collector_failed, never as healthy, without the error text', async () => {
     const secret = 'postgres://alice-example:hunter2@db.example.invalid:5432/brain';
     const fail = async () => { throw new Error(`connect ECONNREFUSED ${secret}`); };
-    const engine = { getStats: fail, getHealth: fail, getConfig: fail, executeRaw: fail };
+    const engine = { getStats: fail, getHealth: fail, getConfig: fail, executeRaw: fail, listStuckActiveJobsByName: fail };
     const report = await runAdvisor(ctx(engine));
     const ids = report.findings.map((f) => f.id);
     expect(ids).toContain('collector_failed:usage-shape');
@@ -207,6 +209,11 @@ describe('collect-stalled-jobs', () => {
         if (new RegExp(`FROM ${table}\\b`).test(sql)) throw err;
         return [];
       },
+      // The stuck-jobs arm reads minion_jobs through an engine member.
+      listStuckActiveJobsByName: async () => {
+        if (table === 'minion_jobs') throw err;
+        return [];
+      },
     };
   }
 
@@ -233,17 +240,32 @@ describe('collect-stalled-jobs', () => {
   });
 
   test('reports stalled jobs and stale sync', async () => {
-    let call = 0;
     const engine = {
-      executeRaw: async () => {
-        call++;
-        if (call === 1) return [{ name: 'embed-backfill', n: 2 }];
-        return [{ id: 'wiki' }];
-      },
+      listStuckActiveJobsByName: async () => [{ name: 'embed-backfill', n: 2 }],
+      executeRaw: async () => [{ id: 'wiki' }],
     };
     const out = await collectStalledJobs.collect(ctx(engine as never));
     expect(out.find((f) => f.id === 'stalled_job:embed-backfill')).toBeDefined();
     expect(out.find((f) => f.id === 'stale_sync:wiki')).toBeDefined();
+  });
+});
+
+// Value: protects=an archived source never gets a stale_sync finding (its gbrain sync fix cannot run); fails_when=the weekly checkup nags about a source the user retired; why_new=#7281; seam=none; no_claim=a purge finding for archived sources
+describe('collect-stalled-jobs on a real brain (#7281)', () => {
+  let engine: PGLiteEngine;
+  beforeAll(async () => {
+    engine = new PGLiteEngine();
+    await engine.connect({ database_url: '' });
+    await engine.initSchema();
+  });
+  afterAll(async () => { await engine.disconnect(); });
+
+  test('an archived stale source is skipped; a live stale source is still reported', async () => {
+    await engine.executeRaw(`INSERT INTO sources (id, name, last_sync_at) VALUES ('source-a', 'source-a', now() - interval '30 days'), ('source-b', 'source-b', now() - interval '30 days')`);
+    await engine.executeRaw(`UPDATE sources SET archived = true, archived_at = now() WHERE id = 'source-a'`);
+    const ids = (await collectStalledJobs.collect(ctx(engine))).map((f) => f.id);
+    expect(ids).toContain('stale_sync:source-b');
+    expect(ids).not.toContain('stale_sync:source-a');
   });
 });
 

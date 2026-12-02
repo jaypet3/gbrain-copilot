@@ -39,7 +39,7 @@
 import type { BrainEngine, ReservedConnection } from '../engine.ts';
 import { PoolCapacityError } from '../pool-budget.ts';
 import { READ_WRITE_BEGIN } from '../postgres-engine/read-write-transactions.ts';
-import { withReadDeadline } from '../read-deadline.ts';
+import { ReadDeadlineError, withReadDeadline } from '../read-deadline.ts';
 import { recordClaimSql, type ClaimPhaseClock } from './claim-phase.ts';
 import { registerEngineView, viewedEngine } from './switches.ts';
 
@@ -66,6 +66,10 @@ export function isConnectionEnd(error: unknown): error is { code: string } {
   return code === 'CONNECTION_DESTROYED' || code === 'CONNECTION_CLOSED';
 }
 
+function isAbortError(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === 'AbortError';
+}
+
 /** Whether `error` is the server ending a statement at a timeout (ours, or a shorter session one). */
 export function isStatementTimeout(error: unknown): error is { code: string } {
   const code = (error as { code?: unknown } | null)?.code;
@@ -87,11 +91,40 @@ export function isSharedReadFailure(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { [SHARED_READ]?: true })[SHARED_READ] === true;
 }
 
+/**
+ * Typed engine reads that replaced a preparer's `executeRaw` statement (Track 2). Master bounded those statements
+ * through the `executeRaw` hook above; the Postgres engine now ends each of these at the clock's deadline when it runs
+ * under `withReadDeadline` (postgres-engine.ts `preparationRead`), so every preparer view wraps them, with or without
+ * `engineReads`. The label stands in for the statement text on the claim stamp's `last_sql`.
+ */
+export const TYPED_PREPARATION_READS: ReadonlySet<string> = new Set(['getSource', 'getConfigValues', 'readManagedModeRows', 'getSourceStrictness',
+  'readPersistenceBrainId', 'readLocalWriterRow', 'readLedgerSource', 'isFolderRestricted', 'listSourceLocalPaths', 'getChunkReuseRows', 'getPageSealState',
+  'readJournalLimitRows', 'readWriteRequest', 'readWriteRequestById', 'readHeldPageRows', 'readHeldCoverageRows',
+  'readSourceState', 'readAdmissionSource', 'listLinkEndpointPages', 'sharedSkillPackTablePresent', 'listSharedSkillPackRoots',
+  'readSourceMembership', 'getWorktreeBinding', 'readLiveMember', 'readCredentialMemberId', 'readLinkedMember', 'readFolderAccess',
+  'listGuestSourceIds', 'readDatabaseClock', 'listStoredTimelineRowsOrdered', 'matchTakeRows',
+  'listFactWithdrawalDates', 'listCorePageRows', 'lockRegisteredSourceIds',
+  'getConfig', 'getAllConfig', 'listConfigKeys', 'readStoredConfigValue', 'readPageSnapshot', 'getPage',
+  'findDuplicatePage', 'findByTitleFuzzy', 'searchKeyword',
+  'readSegmentTexts', 'readManifest', 'readSegmentedGateEvidence', 'readJobSourceState', 'readJobPrincipal', 'readOauthClient', 'hasLabelledOnlyMember', 'readSegmentedPageHead', 'readSourceIncarnation', 'hasCompanyBrainReceipt', 'readGuestSourceRow', 'listAllSources', 'readStoredPageTier', 'readFactSnapshots',
+  'listForcedCutSeqs', 'readSegmentedVersionBodyBytes',
+  // The access, page-visibility, grant and source reads a preparation makes (caller identity, folder rules, writer fences, credential
+  // grants, source rows): each ran as a raw statement through this view's `executeRaw` before it became a typed member.
+  'readWriteVisibilityProbe', 'readWriterSlugFence', 'readOAuthClientWriteGrant', 'readAccessTokenWriteGrant', 'shareLockWriteCredential', 'readSourceRow',
+  'readMayActFor', 'readAudiencePrincipals', 'readScopeSourceConfigs', 'readOwnerOnlySourcesPresent', 'readOwnerOnlySourceConfig',
+  // The fence overlay, stored-body and purge-ledger reads a page preparation makes (page-prepare.ts): raw statements before they became typed members.
+  'readFenceOverlayRows', 'readLiveStoredBody', 'readSourcePurgeFlags', 'listPurgedTakeRows']);
+
+/** Test seam (test/e2e/typed-preparation-reads-guard-postgres.test.ts): told of every engine method a bounded view hands out. */
+type PreparationMemberObserver = (member: string, typed: boolean, engineReads: boolean) => void;
+let memberObserver: PreparationMemberObserver | undefined;
+export function observePreparationMembers(observer: PreparationMemberObserver | undefined): void { memberObserver = observer; }
+
 /** The engine a preparer reads through: raw statements bounded by the clock's remaining budget, everything else untouched. */
 export function boundedReads(engine: BrainEngine, clock: ClaimPhaseClock | undefined, opts: { engineReads?: boolean } = {}): BrainEngine {
   const deadlineAt = clock?.deadlineAt;
   if (deadlineAt === undefined || engine.kind !== 'postgres') return engine;
-  return registerEngineView(new Proxy(engine, { get(target, key) {
+  return registerEngineView(new Proxy(engine, { get(target, key, view) {
     if (key === 'executeRaw') return async (sql: string, params?: unknown[], opts?: { signal?: AbortSignal; timeoutMs?: number }) => {
       recordClaimSql(clock, sql);
       if (opts?.signal) return target.executeRaw(sql, params, opts);
@@ -101,7 +134,7 @@ export function boundedReads(engine: BrainEngine, clock: ClaimPhaseClock | undef
         throw new PreparationDeadlineError(clock!.step, null);
       }
       try {
-        // The clock's signal ends only the wait for a free connection (a saturated pool); the statement itself ends at the bound.
+        // The clock's signal ends the wait for a free connection (a saturated pool) and cancels a reserved statement (#8155); otherwise the statement ends at the bound.
         return await target.executeRaw(sql, params, { ...opts, timeoutMs: Math.max(1, deadlineAt - Date.now()), ...(clock!.signal ? { signal: clock!.signal } : {}) });
       } catch (error) {
         // A connection the engine discarded after the budget's cancel (a pooler that never completed the round-trip) is the deadline too.
@@ -113,13 +146,20 @@ export function boundedReads(engine: BrainEngine, clock: ClaimPhaseClock | undef
     };
     const value = Reflect.get(target, key, target);
     if (typeof value !== 'function') return value;
-    if (!opts.engineReads) return value.bind(target);
+    const typedRead = typeof key === 'string' && TYPED_PREPARATION_READS.has(key);
+    if (memberObserver && typeof key === 'string') memberObserver(key, typedRead, opts.engineReads === true);
+    if (!opts.engineReads && !typedRead) return value.bind(target);
     return (...args: unknown[]) => {
-      const result = withReadDeadline(deadlineAt, () => value.apply(target, args));
+      if (typedRead) recordClaimSql(clock, `SELECT FROM ${String(key)}`);
+      // A typed read also takes the clock's signal, as master's raw statement did (#8155); a shared memo read drops it.
+      const result = withReadDeadline(deadlineAt, () => value.apply(target, args), typedRead ? clock!.signal : undefined);
       return result instanceof Promise ? result.catch(error => {
-        if (!isStatementTimeout(error) || isSharedReadFailure(error) || Date.now() < deadlineAt) throw error;
+        // The clock's abort ended the read and discarded its connection: the error is the abort reason the consumer knows.
+        if (typedRead && clock!.signal?.aborted && !isSharedReadFailure(error) && (isAbortError(error) || isConnectionEnd(error))) throw clock!.signal.reason;
+        const refused = error instanceof ReadDeadlineError;
+        if (!refused && (!isStatementTimeout(error) || isSharedReadFailure(error) || Date.now() < deadlineAt)) throw error;
         if (clock!.signal?.aborted) throw clock!.signal.reason;
-        throw new PreparationDeadlineError(clock!.step, error.code, error);
+        throw new PreparationDeadlineError(clock!.step, refused ? null : error.code, error);
       }) : result;
     };
   } }), viewedEngine(engine));

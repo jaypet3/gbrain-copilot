@@ -154,6 +154,45 @@ describe('G2 plumbing door commit', () => {
     expect(git(root, 'status', '--porcelain')).toBe('');
   });
 
+  for (const how of ['git commit', 'plumbing']) test(`GST-2552: a commit of the same file (${how}) before update-ref refuses git_target_changed; the other commit stays HEAD`, async () => {
+    const root = repo({ 'notes/a.md': 'a\n' });
+    let human = '';
+    doorSeams.beforeUpdateRef = (_root, attempt) => {
+      if (attempt) return;
+      if (how === 'git commit') {
+        put(root, 'notes/a.md', 'a, committed by hand\n');
+        git(root, 'add', '--', 'notes/a.md'); git(root, 'commit', '-qm', 'a commit of the same file');
+      } else {
+        const other = { ...env, GIT_INDEX_FILE: join(root, '.git', 'other-index') };
+        const run = (args: string[], input?: string) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: other, input }).trim();
+        run(['read-tree', 'HEAD']);
+        run(['update-index', '--cacheinfo', `100644,${run(['hash-object', '-w', '--stdin'], 'a, committed by hand\n')},notes/a.md`]);
+        git(root, 'update-ref', 'refs/heads/main', run(['commit-tree', run(['write-tree']), '-p', 'HEAD', '-m', 'a commit of the same file']));
+      }
+      human = git(root, 'rev-parse', 'HEAD');
+    };
+    put(root, 'notes/a.md', 'a, second revision\n');
+    const error = await refusal(door(root, 'notes/a.md'));
+    expect(error).toMatchObject({ code: 'git_target_changed' });
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(human);
+    expect(git(root, 'show', 'HEAD:notes/a.md')).toBe('a, committed by hand');
+  });
+
+  test('GST-2552: a commit that swept in the planned file before update-ref is not a change; the write lands on it', async () => {
+    const root = repo({ 'notes/a.md': 'a\n', 'other/c.md': 'c\n' });
+    let human = '';
+    doorSeams.beforeUpdateRef = (_root, attempt) => {
+      if (attempt) return;
+      put(root, 'other/c.md', 'c, committed by hand\n');
+      git(root, 'add', '-A'); git(root, 'commit', '-qm', 'a commit that took every change');
+      human = git(root, 'rev-parse', 'HEAD');
+    };
+    put(root, 'notes/a.md', 'a, second revision\n');
+    expect(await door(root, 'notes/a.md')).toBe(human);
+    expect(git(root, 'show', 'HEAD:notes/a.md')).toBe('a, second revision');
+    expect(git(root, 'status', '--porcelain')).toBe('');
+  });
+
   test('a branch that moves again refuses; Git and the index keep the other commits', async () => {
     const root = repo({ 'notes/a.md': 'a\n' });
     const seed = git(root, 'rev-parse', 'HEAD:notes/a.md');
@@ -226,6 +265,65 @@ describe('G2 plumbing door commit', () => {
     expect(error?.message).toContain('notes/ignored.md');
     expect(git(top, 'rev-parse', 'HEAD')).toBe(commit!);
     expect(git(top, 'ls-files', '--', 'brain/notes/ignored.md')).toBe('');
+  });
+
+  // #8321: an old Git recorded group-writable files as 100664, which `hash-object -t tree` refuses in a rebuilt tree.
+  /** HEAD with `paths` re-recorded at the legacy mode 100664 (mktree keeps it raw), committed on main. */
+  function legacyModes(root: string, paths: string[], legacy = '100664'): void {
+    const rebuild = (dir: string): string => lines(raw(root, 'ls-tree', `HEAD:${dir}`)).map(line => {
+      const [meta, name] = line.split('\t') as [string, string];
+      const [mode, type, oid] = meta.split(' ') as [string, string, string];
+      const path = dir ? `${dir}/${name}` : name;
+      if (type === 'tree') return `${mode} tree ${paths.some(p => p.startsWith(`${path}/`)) ? mktree(rebuild(path)) : oid}\t${name}`;
+      return `${paths.includes(path) ? legacy : mode} ${type} ${oid}\t${name}`;
+    }).join('\n') + '\n';
+    const mktree = (listing: string) => execFileSync('git', ['-C', root, 'mktree'], { input: listing, encoding: 'utf8', env }).trim();
+    const commit = git(root, 'commit-tree', mktree(rebuild('')), '-p', 'HEAD', '-m', 'legacy modes');
+    git(root, 'update-ref', 'refs/heads/main', commit);
+  }
+  const rawMode = (root: string, rev: string, name: string) => {
+    const tree = execFileSync('git', ['-C', root, 'cat-file', 'tree', rev], { env }).toString('latin1');
+    return new RegExp(`(\\d+) ${name}\\0`).exec(tree)?.[1];
+  };
+
+  test('a 100664 sibling no longer blocks an edit, an add or a removal; it is recorded as 100644 with its blob kept', async () => {
+    const root = repo({ 'notes/a.md': 'a\n', 'notes/b.md': 'b\n', 'notes/legacy.md': 'legacy\n', 'top.md': 'top\n', 'other/old.md': 'old\n' });
+    legacyModes(root, ['notes/legacy.md', 'top.md', 'other/old.md']);
+    const legacyBlob = git(root, 'rev-parse', 'HEAD:notes/legacy.md');
+    const otherTree = git(root, 'rev-parse', 'HEAD:other');
+    expect(rawMode(root, 'HEAD:notes', 'legacy.md')).toBe('100664');
+
+    put(root, 'notes/a.md', 'a, second revision\n');
+    await door(root, 'notes/a.md');
+    expect(git(root, 'show', 'HEAD:notes/a.md')).toBe('a, second revision');
+    expect(rawMode(root, 'HEAD:notes', 'legacy.md')).toBe('100644');
+    expect(rawMode(root, 'HEAD', 'top.md')).toBe('100644');
+    expect(git(root, 'rev-parse', 'HEAD:notes/legacy.md')).toBe(legacyBlob);
+    expect(git(root, 'rev-parse', 'HEAD:other')).toBe(otherTree);
+    expect(rawMode(root, 'HEAD:other', 'old.md')).toBe('100664');
+
+    legacyModes(root, ['notes/legacy.md']);
+    put(root, 'notes/new.md', 'new\n');
+    await door(root, 'notes/new.md');
+    expect(git(root, 'show', 'HEAD:notes/new.md')).toBe('new');
+    expect(rawMode(root, 'HEAD:notes', 'legacy.md')).toBe('100644');
+
+    legacyModes(root, ['notes/legacy.md']);
+    unlinkSync(join(root, 'notes/b.md'));
+    await commitThroughDoor(root, [{ path: join(root, 'notes/b.md'), planned: null }]);
+    expect(lines(git(root, 'ls-tree', '--name-only', 'HEAD:notes'))).toEqual(['a.md', 'legacy.md', 'new.md']);
+    expect(rawMode(root, 'HEAD:notes', 'legacy.md')).toBe('100644');
+    expect(git(root, 'status', '--porcelain')).toBe('');
+  });
+
+  test('a sibling at another legacy mode keeps its execute bit: 100775 is recorded as 100755', async () => {
+    const root = repo({ 'notes/a.md': 'a\n', 'notes/run.sh': 'echo run\n' });
+    legacyModes(root, ['notes/run.sh'], '100775');
+    expect(rawMode(root, 'HEAD:notes', 'run.sh')).toBe('100775');
+    put(root, 'notes/a.md', 'a, second revision\n');
+    await door(root, 'notes/a.md');
+    expect(git(root, 'show', 'HEAD:notes/a.md')).toBe('a, second revision');
+    expect(rawMode(root, 'HEAD:notes', 'run.sh')).toBe('100755');
   });
 
   test('a sibling whose name is not UTF-8 is carried over unchanged', async () => {
