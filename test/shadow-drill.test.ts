@@ -364,7 +364,7 @@ describe('gbrain engine shadow drill', () => {
   test('--evals fetches and caches; with no flag both halves run; offline it exits 1 with the reason', async () => {
     const text = JSON.stringify(gatesObject());
     const routes: Record<string, string> = {
-      [`https://github.com/garrytan/gbrain/releases/download/${TAG}/gbrain-eval-gates.pin.json`]: JSON.stringify(pinFor(text)), [evalUrl()]: text,
+      [`https://github.com/jaypetez/gbrain-copilot/releases/download/${TAG}/gbrain-eval-gates.pin.json`]: JSON.stringify(pinFor(text)), [evalUrl()]: text,
     };
     const fetcher = (async (url: string) => (routes[url] ? new Response(routes[url]) : new Response('', { status: 404 }))) as unknown as typeof fetch;
     const evals = await cli(['drill', '--evals', '--json'], seeded, { fetchEvals: { fetch: fetcher, hostTarget: TARGET } });
@@ -934,7 +934,7 @@ describe('gbrain engine shadow drill: a shadow deleted by the backup half is not
     dirs.push(home);
     const fileText = JSON.stringify(gatesObject());
     const routes: Record<string, string> = {
-      [`https://github.com/garrytan/gbrain/releases/download/${TAG}/gbrain-eval-gates.pin.json`]: JSON.stringify(pinFor(fileText)), [evalUrl()]: fileText,
+      [`https://github.com/jaypetez/gbrain-copilot/releases/download/${TAG}/gbrain-eval-gates.pin.json`]: JSON.stringify(pinFor(fileText)), [evalUrl()]: fileText,
     };
     const fetcher = (async (url: string) => (routes[url] ? new Response(routes[url]) : new Response('', { status: 404 }))) as unknown as typeof fetch;
     const out: string[] = [];

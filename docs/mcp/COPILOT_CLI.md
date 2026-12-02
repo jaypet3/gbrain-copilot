@@ -82,7 +82,7 @@ gbrain connect https://YOUR-DOMAIN.ngrok.app --token gbrain_xxx --agent copilot 
 honoring `$COPILOT_HOME` — then verifies the token by calling
 `get_brain_identity`, so a wrong or expired token fails now, not silently on
 the agent's first request. An existing `gbrain` entry is only replaced with
-`--force`.)
+`--force`. An unreadable or malformed config is never overwritten.)
 
 Pipe-friendly machine output (token redacted unless `--show-token`):
 

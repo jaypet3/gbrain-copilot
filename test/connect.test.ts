@@ -1,5 +1,5 @@
 import { test, expect, describe } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -1332,6 +1332,29 @@ describe('runConnect --install --agent copilot (config-file write)', () => {
     expect(r.exitCode).toBe(1);
     expect(writes.length).toBe(0);
     expect(r.err.join('\n')).toMatch(/not valid JSON/);
+  });
+
+  test('a config path that cannot be read is not treated as an absent file', () => {
+    const home = mkdtempSync(join(tmpdir(), 'gb-connect-copilot-read-'));
+    const path = join(home, 'mcp-config.json');
+    try {
+      mkdirSync(path);
+      const result = Bun.spawnSync([
+        process.execPath, join(import.meta.dir, '../src/cli.ts'), 'connect', 'https://brain.example.com/mcp',
+        '--token', 'gbrain_test', '--agent', 'copilot', '--install', '--yes',
+      ], {
+        cwd: home,
+        env: { ...process.env, COPILOT_HOME: home, GBRAIN_HOME: home, GBRAIN_SKIP_STARTUP_HOOKS: '1' },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain(`Could not read ${path}`);
+      expect(result.stderr.toString()).not.toContain('gbrain_test');
+      expect(statSync(path).isDirectory()).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('probe failure warns + exits 1 + never echoes the token', async () => {

@@ -93,10 +93,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # Gate shards are planned under 12 minutes (25 when a 12-minute plan would pass
+    # Gate shards are planned under 12 minutes (30 when a 12-minute plan would exceed
     # GitHub's 256-job matrix limit) and race-hunt shards under 55;
     # the margin covers checkout, install and the snapshot build.
-    timeout-minutes: ${{ fromJSON(inputs.mode == 'gate' && '35' || '65') }}
+    timeout-minutes: ${{ fromJSON(inputs.mode == 'gate' && '40' || '65') }}
     strategy:
       fail-fast: false
       # Bounded so a large fix-wave PR queues its shards instead of starving

@@ -31,7 +31,7 @@ export async function checkBehaviorChanges(engine: BrainEngine | null, opts: { c
     const baseline = await brainBaseline(engine, brainKey, { persist: false });
     const notice = behaviorChangesNotice(await chainDisclosure(engine, cfg), { after: baseline });
     if (!notice) {
-      return { name: 'behavior_changes', status: 'ok', message: `Nothing to disclose: this brain is a fresh install at v${baseline}, after every disclosed behavior change, so the one-time behavior-change notice does not apply.` };
+      return { name: 'behavior_changes', status: 'ok', message: 'Nothing to disclose: the brain baseline already covers every included behavior change, so the one-time notice does not apply.' };
     }
     return {
       name: 'behavior_changes', status: 'ok', message: notice.why, ...(notice.fix ? { fix: notice.fix } : {}),

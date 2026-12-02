@@ -11,7 +11,7 @@ import { parseGlobalFlags } from '../src/core/cli-options.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 const MODEL = 'openai:text-embedding-3-small';
-const DOCS = 'https://github.com/garrytan/gbrain/blob/master/docs/guides/embedding-migration.md#recovery';
+const DOCS = 'https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/embedding-migration.md#recovery';
 const SECRET = 'synthetic-credential-never-print';
 const PRIVATE_BODY = 'SYNTHETIC_PRIVATE_BODY_NEVER_PRINT';
 const cliPath = join(import.meta.dir, '../src/cli.ts');

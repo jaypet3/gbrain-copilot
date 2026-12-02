@@ -21,7 +21,7 @@ const action = (over: Partial<Action> = {}): Action => ({
   argv: ['gbrain', 'doctor', '--json'], consent: [], actor: 'agent', why: 'w', requires_exclusive: false, ...over,
 });
 
-beforeAll(() => __setDocsRefForTests('main'));
+beforeAll(() => __setDocsRefForTests('master'));
 afterAll(() => __setDocsRefForTests(null));
 
 describe('deriveNext decision table (first matching row wins)', () => {
@@ -65,7 +65,7 @@ describe('renderAction', () => {
   test('then renders recursively; docs become absolute', () => {
     const r = renderAction(action({ docs: 'docs/guides/repair.md#x', then: action({ argv: ['gbrain', 'sync'] }) }), ctx({ transport: 'cli' }));
     expect(r.then?.command).toBe('gbrain sync');
-    expect(r.docs).toBe('https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/repair.md#x');
+    expect(r.docs).toBe('https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#x');
   });
 });
 
@@ -106,11 +106,11 @@ describe('injection and quoting', () => {
 });
 
 describe('docsUrl / paramRef', () => {
-  test('source checkout → main; published → version tag; fork base wins', async () => {
-    expect(docsUrl('docs/a.md#b')).toBe('https://github.com/jaypetez/gbrain-copilot/blob/main/docs/a.md#b');
+  test('source checkout → master; published → version tag; fork base wins', async () => {
+    expect(docsUrl('docs/a.md#b')).toBe('https://github.com/garrytan/gbrain/blob/master/docs/a.md#b');
     __setDocsRefForTests(`v${VERSION}`);
-    expect(docsUrl('docs/a.md#b')).toBe(`https://github.com/jaypetez/gbrain-copilot/blob/v${VERSION}/docs/a.md#b`);
-    __setDocsRefForTests('main');
+    expect(docsUrl('docs/a.md#b')).toBe(`https://github.com/garrytan/gbrain/blob/v${VERSION}/docs/a.md#b`);
+    __setDocsRefForTests('master');
     await withEnv({ LLMS_REPO_BASE: 'https://raw.example.test/fork/main' }, () => {
       expect(docsUrl('docs/a.md#b')).toBe('https://raw.example.test/fork/main/docs/a.md#b');
     });

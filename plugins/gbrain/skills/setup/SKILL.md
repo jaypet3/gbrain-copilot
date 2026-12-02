@@ -17,10 +17,9 @@ mutating: true
 
 # Set up GBrain memory
 
-Give the agent the user already has a reliable memory. Preserve its identity,
-native memory, existing instructions, and unrelated configuration. Start with
-keyless storage and keyword retrieval. A private repository, identity interview,
-automatic capture, paid API key, or background service is not a prerequisite.
+Add keyless memory and keyword retrieval to the existing agent. Preserve its
+identity, native memory, instructions, and unrelated configuration. No private
+repo, identity interview, automatic capture, paid key, or background service is needed.
 
 ## Contract
 
@@ -46,9 +45,8 @@ Use the user's existing context; do not repeat choices they already made.
 | Explicitly create a new personal agent with identity and a private repo | Follow [BOOTSTRAP_FOR_AGENTS.md](https://github.com/jaypetez/gbrain-copilot/blob/main/BOOTSTRAP_FOR_AGENTS.md). `gbrain bootstrap` is for this explicit request. |
 | Explicitly configure per-worktree code engines with shared artifacts | Follow [topologies](https://github.com/jaypetez/gbrain-copilot/blob/main/docs/architecture/topologies.md). Brain and source routing must be set independently. |
 
-If intent is unclear, default to memory for the existing agent. Ask only for
-missing information needed to choose a safe target, such as which existing
-brain to connect or which Muse directory is durable.
+If intent is unclear, add memory to the existing agent. Ask only for missing
+details needed to choose a safe brain or durable directory.
 
 ## Phase 2: Inspect, install, or repair
 
@@ -59,10 +57,9 @@ gbrain engine status --json
 gbrain engine status --probe
 ```
 
-These commands work while the database is down. Inspect the engine,
-configuration provenance, root, and source. Ambient database/MCP settings or a
-working-directory mount are not authorization to adopt that database.
-`GBRAIN_HOME` alone does not isolate all routing.
+These commands work even if the database is down. Inspect engine, config provenance, root, and source.
+Ambient settings or a mount do not authorize adopting a database, and
+`GBRAIN_HOME` alone does not isolate routing.
 
 For Grok Bot/Muse, let the setup helper inspect and isolate the chosen root.
 Do not run another global init around it. Its receipt distinguishes absent,

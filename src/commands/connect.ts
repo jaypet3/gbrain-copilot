@@ -624,8 +624,9 @@ const defaultDeps: ConnectDeps = {
   readTextFile: (path) => {
     try {
       return readFileSync(path, 'utf-8');
-    } catch {
-      return null;
+    } catch (error) { // silent-read-ok: only an absent config can be created.
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+      throw error;
     }
   },
   writeTextFile: (path, content) => {
@@ -918,8 +919,14 @@ export async function runConnect(args: string[], deps: ConnectDeps = defaultDeps
 
     await installConsent(args, f, url, `${spec.label} (${configPath})`, deps);
 
+    let existing: string | null;
+    try {
+      existing = readTextFile(configPath);
+    } catch (error) {
+      fail(`Could not read ${configPath}: ${redactToken(error instanceof Error ? error.message : String(error), realToken)}`);
+    }
     const merged = mergeCopilotMcpConfig(
-      readTextFile(configPath),
+      existing,
       f.name,
       buildCopilotServerEntry({ url, token: realToken }),
       f.force,

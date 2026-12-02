@@ -35,9 +35,9 @@ import {
 const ROOT = resolve(import.meta.dir, '..', '..');
 export const GATE_SHARD_BUDGET_MS = 12 * 60_000;
 export const GATE_UNMEASURED_QUANTILE = 0.95;
-/** GitHub refuses a job matrix over 256 entries; past it the gate re-plans at the old 25-minute budget. */
+/** GitHub refuses a job matrix over 256 entries; past it the gate packs the same work into longer shards. */
 export const GATE_MAX_SHARDS = 256;
-export const GATE_FALLBACK_SHARD_BUDGET_MS = 25 * 60_000;
+export const GATE_FALLBACK_SHARD_BUDGET_MS = 30 * 60_000;
 export const RACE_SHARD_BUDGET_MS = 55 * 60_000;
 export const RACE_BASE_SHARDS = 6;
 export const RACE_MAX_SHARDS = 12;

@@ -21,7 +21,7 @@ const render = (over: Partial<RenderContext> = {}): RenderContext => ({
 });
 const cx = (over: Partial<AgentErrorContext> = {}): AgentErrorContext => ({ transport: 'stdio', render: render(), ...over });
 
-beforeAll(() => __setDocsRefForTests('main'));
+beforeAll(() => __setDocsRefForTests('master'));
 afterAll(() => __setDocsRefForTests(null));
 
 describe('normaliser rows', () => {
@@ -41,7 +41,7 @@ describe('normaliser rows', () => {
     const env = toAgentError(e, cx({ transport: 'cli', render: render({ transport: 'cli' }) }));
     expect(env.fix?.argv).toEqual(['gbrain', 'sources', 'refresh', '--source', 'wiki', '--stash']);
     expect(env.suggestion).toBe('gbrain sources refresh --source wiki --stash');
-    expect(env.docs).toBe('https://github.com/jaypetez/gbrain-copilot/blob/main/docs/guides/write-refusals.md#refresh_dirty');
+    expect(env.docs).toBe('https://github.com/garrytan/gbrain/blob/master/docs/guides/write-refusals.md#refresh_dirty');
   });
 
   test('StructuredAgentError → its code and hint', () => {

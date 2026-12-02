@@ -31,7 +31,7 @@
  * this brain × channel (× client) was shown, or after the brain's baseline
  * when it was never shown one. The baseline (the first gbrain version that
  * saw it, `0` when it already existed) is recorded once under GBRAIN_HOME:
- * `gbrain init` stamps a database it creates with this version; otherwise
+ * `gbrain init` stamps a new brain through the newest included notice; otherwise
  * the first look decides from the recorded upgrade history
  * (`upgrade-state.json` `from` below the newest row) or the brain's own
  * creation time (its oldest `sources.created_at` more than
@@ -145,7 +145,7 @@ function writeBaseline(brainKey: string, since: string, exclusive: boolean): voi
 
 /** `gbrain init` created this brain's database: it is a fresh install at this version. */
 export function stampFreshBrainBaseline(brainKey: string): void {
-  writeBaseline(brainKey, VERSION, false);
+  writeBaseline(brainKey, laterRelease(VERSION, BEHAVIOR_NOTICE_SINCE), false);
 }
 
 /** `gbrain upgrade` recorded an upgrade from a release older than the newest disclosed change. */
@@ -186,7 +186,7 @@ export async function brainBaseline(
   if (recorded) return recorded;
   const now = opts.now ?? Date.now();
   const predates = upgradedAcrossRelease() || (engine !== null && await brainCreatedBefore(engine, now - FRESH_BRAIN_GRACE_MS));
-  const since = predates ? PREDATES : VERSION;
+  const since = predates ? PREDATES : laterRelease(VERSION, BEHAVIOR_NOTICE_SINCE);
   if (!opts.persist) return since;
   writeBaseline(brainKey, since, true);
   return readBaseline(brainKey) ?? since;

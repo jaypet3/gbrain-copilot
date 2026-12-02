@@ -82,6 +82,7 @@ env:
   GBRAIN_FUNCTION_SIZE_BASE_REF: origin/main
   GBRAIN_CHANGELOG_BASE_REF: origin/main
   GBRAIN_RELEASE_BASE_REF: origin/main
+  GBRAIN_SURFACE_BASE_REF: origin/main
 
 jobs:
   # Trunk Dynamic CI filter (docs/ci-event-parity.md#trunk-dynamic-ci). It asks Trunk
@@ -685,6 +686,17 @@ jobs:
       # check:schema-migration-order compares new schema migrations with
       # origin/main's latest version; a depth-1 fetch of the ref is enough.
       - run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+      - name: Bootstrap the public-surface baseline on the first upstream sync
+        run: |
+          if ! git cat-file -e origin/main:docs/contracts/public-surface.json; then
+            # main predates this guard. Import the reviewed upstream baseline
+            # rather than treating its existing notices as new fork notices.
+            upstream=e17a06aa0f86f810f40fd5c6c7dfe0988bd631b6
+            git fetch --no-tags --depth=32 --filter=blob:none origin "$GITHUB_SHA"
+            git merge-base --is-ancestor "$upstream" HEAD
+            git cat-file -e "$upstream:docs/contracts/public-surface.json"
+            echo "GBRAIN_SURFACE_BASE_REF=$upstream" >> "$GITHUB_ENV"
+          fi
       # check:vendor-postgres rebuilds vendor/postgres from two pinned downloads (npm, GitHub). They are kept by content
       # hash, so a transient outage cannot turn verify red; every file is hash-checked on use, so a mismatch still fails.
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3

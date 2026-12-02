@@ -68,19 +68,22 @@ describe('gate plan', () => {
     expect(plan.shards.flatMap(s => s.items).reduce((n, i) => n + i.count, 0)).toBe(10);
   });
 
-  test('a plan past 256 shards at 12 minutes is re-planned at 25 minutes so GitHub accepts the matrix', () => {
+  test('a large sync repacks all iterations into a GitHub matrix without dropping files', () => {
     const { root, base } = repo({ 'test/a.test.ts': "test('a', () => {});\n" });
-    const files = Array.from({ length: 130 }, (_, i) => `test/n${i}.test.ts`);
+    const files = Array.from({ length: 257 }, (_, i) => `test/n${i}.test.ts`);
     const head = commit(root, Object.fromEntries(files.map(f => [f, "test('n', () => {});\n"])));
-    const unit = new Map(files.map(f => [f, 100_000] as [string, number]));
+    const unit = new Map(files.map(f => [f, 80_000] as [string, number]));
     const plan = isPlan(planGate(root, { event: 'pull_request', baseSha: base, headSha: head }, { ...weights(), unit }));
     expect(plan.shards.length).toBeLessThanOrEqual(256);
-    expect(plan.shards.some(s => s.estimateMs > 12 * 60_000)).toBe(true);
-    expect(plan.shards.every(s => s.estimateMs <= 25 * 60_000)).toBe(true);
-    expect(plan.shards.flatMap(s => s.items).reduce((n, i) => n + i.count, 0)).toBe(1300);
+    expect(plan.shards.some(s => s.estimateMs > 25 * 60_000)).toBe(true);
+    expect(plan.shards.every(s => s.estimateMs <= 30 * 60_000)).toBe(true);
+    const items = plan.shards.flatMap(s => s.items);
+    const iterations = new Map<string, number>();
+    for (const item of items) iterations.set(item.file, (iterations.get(item.file) ?? 0) + item.count);
+    expect(iterations).toEqual(new Map(files.map(f => [f, 10])));
   });
 
-  test('a plan still past 256 shards at 25 minutes fails with a named error instead of a matrix GitHub refuses', () => {
+  test('a plan still past 256 shards at 30 minutes fails with a named error instead of a matrix GitHub refuses', () => {
     const { root, base } = repo({ 'test/a.test.ts': "test('a', () => {});\n" });
     const files = Array.from({ length: 257 }, (_, i) => `test/n${i}.test.ts`);
     const head = commit(root, Object.fromEntries(files.map(f => [f, "test('n', () => {});\n"])));

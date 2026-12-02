@@ -13,7 +13,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { VERSION } from '../version.ts';
-import { DEFAULT_BRANCH, GITHUB_URL } from './repo-coordinates.ts';
 import { OperationError, __registerOperationErrorRenderer, provesNotAdmitted, type WithdrawnDetail } from './ops/contract.ts';
 import { StructuredAgentError } from './errors.ts';
 import { canonicalCodeFor, codeEntry, codeClass, codeRetryable, exitCodeForCode } from './error-catalogue.ts';
@@ -213,7 +212,7 @@ export function paramRef(ctx: { transport: Transport }, param: string): string {
 
 // ── docs URLs ──────────────────────────────────────────────────────────────
 
-const REPO_BLOB = `${GITHUB_URL}/blob`;
+const REPO_BLOB = 'https://github.com/garrytan/gbrain/blob';
 let docsRefOverride: string | null = null;
 
 /** Test seam: pin the ref docsUrl() uses (null restores detection). */
@@ -222,12 +221,12 @@ export function __setDocsRefForTests(ref: string | null): void { docsRefOverride
 function docsRef(): string {
   if (docsRefOverride !== null) return docsRefOverride;
   const root = join(import.meta.dir, '..', '..');
-  return existsSync(join(root, '.git')) ? DEFAULT_BRANCH : `v${VERSION}`;
+  return existsSync(join(root, '.git')) ? 'master' : `v${VERSION}`;
 }
 
 /**
  * Absolute docs URL for a repo-relative anchor (`docs/guides/x.md#y`).
- * Published package → the `v<VERSION>` tag; source checkout → the default branch;
+ * Published package → the `v<VERSION>` tag; source checkout → `master`;
  * `LLMS_REPO_BASE` (fork override, same knob as build:llms) wins.
  */
 export function docsUrl(anchor: string): string {
