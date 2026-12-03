@@ -50,6 +50,8 @@ import { resolveRepairScope, type RepairKind } from '../src/core/repair/core.ts'
 import { repairRunner } from '../src/core/repair/registry.ts';
 import { __resetPrivateVisibilityCacheForTests } from '../src/core/search/private-visibility.ts';
 import { __setMaintenanceWriteWaitForTests } from '../src/core/persistence/maintenance-wait.ts';
+import { isTerminalWriteState, isWriteReceipt } from '../src/core/persistence/types.ts';
+import { pendingReceiptOf } from '../src/core/persistence/write-wait.ts';
 import { resetSyncPreparationBudget } from '../src/core/persistence/sync-waivers.ts';
 import { moveRuledSharedHeld } from '../src/core/facts/held-fact-move.ts';
 import { acquireWorktree, getWorktreeBinding } from '../src/core/persistence/ownership.ts';
@@ -57,6 +59,7 @@ import { durableGitRepo, git } from './helpers/git-publication.ts';
 import { managedBrain, settleManagedGitEffects, type ManagedBrain } from './helpers/managed-brain.ts';
 import { isolatedSharedSkillsEngine } from './helpers/shared-skills-engine.ts';
 import { requirePostgresTestDatabase, testBackends } from './helpers/test-backends.ts';
+import { waitForValue } from './helpers/wait-for.ts';
 
 const HOLD = 'memory/unattributed';
 const ENTITY = 'partners/alice-example/deal-notes';
@@ -65,7 +68,23 @@ const page = (title: string, extra = '') => `---\ntype: note\ntitle: ${title}\n$
 const gitRepo = (ignored = '') => ({ root }: { root: string }) => { writeFileSync(join(root, '.gitignore'), `${ignored}\n`); durableGitRepo(root, ['.gitignore']); };
 const call = (ctx: OperationContext, name: string, params: Record<string, unknown>) =>
   operationsByName[name]!.handler(ctx, { request_id: randomUUID(), ...params }) as Promise<Record<string, any>>;
-const remember = (ctx: OperationContext, fact: string, entity: string) => call(ctx, 'remember', { fact, entity, provenance: 'chat 2026-11-12' });
+async function remember(ctx: OperationContext, fact: string, entity: string) {
+  const requestId = randomUUID();
+  const submit = () => call(ctx, 'remember', { fact, entity, provenance: 'chat 2026-11-12', request_id: requestId });
+  try {
+    return await submit();
+  } catch (error) {
+    const pending = pendingReceiptOf(error);
+    if (pending?.request_id !== requestId) throw error;
+    await waitForValue(async () => {
+      const receipt: unknown = await call(ctx, 'get_write_request', { request_id: requestId });
+      if (!isWriteReceipt(receipt) || receipt.request_id !== requestId) throw new Error(`Missing remember receipt ${requestId}`);
+      return isTerminalWriteState(receipt.state) ? receipt : null;
+    }, { timeoutMs: 30_000, intervalMs: 100, label: `remember receipt ${requestId}` });
+    // Replaying the same request returns the full verb result or its terminal refusal.
+    return submit();
+  }
+}
 const head = (root: string, file: string) => { try { return git(root, 'show', `HEAD:${file}`); } catch { return ''; } };
 const everCommitted = (root: string, path: string) => git(root, 'log', '--all', '--format=%H', '--', path).trim() !== '';
 const factRows = (engine: BrainEngine, claim: string) => engine.executeRaw<{ id: number; entity_slug: string | null; source_markdown_slug: string | null; row_num: number | null }>(
@@ -156,6 +175,36 @@ for (const backend of testBackends()) describe(`[${backend}] the folder-rule hol
     await run(brain);
   }, { databaseUrl, setup: gitRepo(ignored) });
   const rules = (engine: BrainEngine, list: FolderRule[], approved = false) => proposeRevision(engine, 'default', list, { origin: 'cli', store: 'database', approved });
+
+  test('a seed save follows its accepted receipt and commits exactly once', () => strict(async ({ engine, ctx, root }) => {
+    let lock = await acquireWorktree((await getWorktreeBinding(engine, 'default'))!, 1000);
+    expect(lock).not.toBeNull();
+    const lookup = operationsByName.get_write_request!;
+    const readReceipt = lookup.handler;
+    const requestIds = new Set<string>();
+    const spy = spyOn(lookup, 'handler').mockImplementation(async (callCtx, params) => {
+      requestIds.add(String(params.request_id));
+      const held = lock;
+      lock = null;
+      await held?.release();
+      return readReceipt(callCtx, params);
+    });
+    try {
+      const claim = 'The garden plan names a pending seed delivery.';
+      const saved = await remember({ ...ctx, writeWaitMs: 200 }, claim, 'notes/garden-plan');
+      expect(saved).toMatchObject({ status: 'inserted', page: HOLD, request_id: expect.any(String) });
+      expect([...requestIds]).toEqual([saved.request_id]);
+      expect(await factRows(engine, claim)).toEqual([
+        expect.objectContaining({ id: Number(saved.id), source_markdown_slug: HOLD }),
+      ]);
+      expect(head(root, `${HOLD}.md`)).toContain(claim);
+      expect(await engine.executeRaw("SELECT request_id::text AS request_id, state FROM persistence_requests WHERE operation='remember'"))
+        .toEqual([{ request_id: saved.request_id, state: 'committed' }]);
+    } finally {
+      spy.mockRestore();
+      await lock?.release();
+    }
+  }), 300_000);
 
   test('a ruled entity is held on its folder\'s page in Git before the reply; a rebuild keeps it; the move takes it into the page', () => strict(async ({ engine, ctx, root }) => {
     await rules(engine, [rule('partners', 'partners/', ['alice-example'])]);
